@@ -1,0 +1,932 @@
+"""Focused regressions for DeskMate's vision handoff and motion sequence."""
+import contextlib
+import json
+import math
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+
+from deskauto import Geometry, Pickup, Pose, View, check_feedback, check_voltage
+from deskvision import Observation, detect, fit_camera_to_body, vision_settings
+import timed_pickup
+import vision_pickup
+from robot import (
+    BUTTON_SIGNATURE, DemoError, FeedbackError, Grasp, RELEASE_SIGNATURE, Robot,
+    button_presses, encoder_counts, read_calibration, run_straight_demo,
+)
+
+
+CALIBRATION = {
+    "wheel_diameter_mm": 70, "turn_track_mm": 140,
+    "drive_pwm": 180, "nudge_pwm": 140, "turn_pwm": 160,
+    "gripper_open_us": 1700, "gripper_empty_closed_us": 1100,
+    "gripper_open_adc": 800, "gripper_empty_closed_adc": 350,
+    "lift_up_us": 1200, "lift_down_us": 1600,
+    "pitch_pickup_us": 1450, "pitch_up_us": 1520,
+    "contact_gap_adc": 12, "hold_extra_us": 35,
+}
+AUTO = {
+    "handoff_min_m": 0.02, "handoff_max_m": 0.05, "step_m": 0.045,
+    "lateral_tolerance_m": 0.02, "height_tolerance_m": 0.025,
+    "max_nudge_m": 0.075, "stop_margin_m": 0.005,
+    "search_limit_deg": 30, "search_step_deg": 10, "max_outbound_m": 0.7,
+    "return_tolerance_m": 0.04,
+}
+
+
+class VisionPickupTest(unittest.TestCase):
+    def _make_harness(self, target_world_xy, *, ambiguous_when_centered=False, no_target=False):
+        config = {
+            "wheel_diameter_mm": 70,
+            "lift_down_us": 1680,
+            "lift_up_us": 1850,
+            "pitch_pickup_us": 1700,
+            "pitch_up_us": 1900,
+            "gripper_open_us": 550,
+            "gripper_open_adc": 102,
+            "gripper_close_limit_us": 1300,
+        }
+        vp_cfg = vision_pickup.vision_pickup_settings({})
+        view = View()
+
+        class SimState:
+            x = 0.0
+            y = 0.0
+            yaw_deg = 0.0
+            lift_pwm = 1680
+            pitch_pwm = 1700
+            jaw_pwm = 0
+            grasped = False
+            events = []
+
+        sim = SimState()
+
+        class FakeYaw:
+            velocity = 0.0
+
+            @property
+            def angle(self):
+                return sim.yaw_deg
+
+            @angle.setter
+            def angle(self, value):
+                sim.yaw_deg = value
+
+            def update(self):
+                pass
+
+            def check_update_timing(self):
+                pass
+
+            def reset_update_timing(self):
+                pass
+
+        class FakeRobot:
+            signature = RELEASE_SIGNATURE
+            seq = 0
+
+            def axis(self, name, pulse, guard=None):
+                if guard:
+                    guard()
+                sim.events.append((name, pulse))
+                if name == "lift":
+                    sim.lift_pwm = pulse
+                elif name == "pitch":
+                    sim.pitch_pwm = pulse
+                elif name == "gripper":
+                    sim.jaw_pwm = pulse
+
+            def steer(self, control, guard):
+                elapsed = 0.0
+                counts = [0, 0]
+                for _ in range(120):
+                    push_frames()
+                    guard()
+                    out = control(elapsed, tuple(counts))
+                    if out is None:
+                        return tuple(counts)
+                    left_p, right_p = out
+                    if left_p == 0 and right_p == 0:
+                        FakeYaw.velocity = 0.0
+                    else:
+                        step = (right_p - left_p) * 0.08
+                        sim.yaw_deg += step
+                        FakeYaw.velocity = step * 5.0
+                        counts[0] += left_p
+                        counts[1] += right_p
+                    elapsed += 0.20
+                return tuple(counts)
+
+        class FakeNano:
+            def latest(self, timeout=0):
+                lift = 480 if sim.lift_pwm == 1850 else 434
+                pitch = 480 if sim.pitch_pwm == 1900 else 444
+                if sim.jaw_pwm >= 1100:
+                    sim.grasped = True
+                if sim.jaw_pwm == 550:
+                    sim.grasped = False
+                    jaw = 102
+                elif sim.jaw_pwm == 0:
+                    jaw = 225 if sim.grasped else 80
+                elif sim.jaw_pwm >= 1100:
+                    jaw = 230
+                else:
+                    jaw = min(230, round(102 + (sim.jaw_pwm - 550) * 0.2))
+                return (pitch, lift, jaw)
+
+            def jaw_sample(self, seconds, guard=None):
+                if guard:
+                    guard()
+                return self.latest()[2]
+
+        def observe():
+            if no_target:
+                return Observation("target_absent")
+            tx, ty = target_world_xy
+            dx, dy = tx - sim.x, ty - sim.y
+            th = math.radians(sim.yaw_deg)
+            fwd = dx * math.cos(th) + dy * math.sin(th)
+            left = -dx * math.sin(th) + dy * math.cos(th)
+            # Camera sits ~3.6 cm left of gripper; object right is -left.
+            cam_x = -left + 0.036
+            cam_z = fwd
+            if cam_z <= 0.10 or abs(math.atan2(cam_x, cam_z)) > math.radians(30):
+                return Observation("target_absent")
+            if ambiguous_when_centered and abs(cam_x - 0.036) < 0.08:
+                return Observation("ambiguous_target")
+            return Observation("target", (cam_x, 0.05, cam_z), (100, 100, 20, 30), (110, 115), 200)
+
+        def push_frames(_t=None):
+            now = time.monotonic()
+            with view.ready:
+                view.frames.append((now + 0.001, observe()))
+                view.ready.notify_all()
+
+        orig_wait = view.ready.wait
+        view.ready.wait = lambda timeout=None: (push_frames(), True)[1]
+
+        def fake_turn(_robot, _yaw, target, _limit, guard, **_kw):
+            sim.yaw_deg = target
+            sim.events.append(("turn", round(target, 1)))
+            push_frames()
+            guard()
+            return target
+
+        def fake_count_drive(_robot, _yaw, heading, counts, _pwm, guard, *,
+                             fast_pwm=None, decel_counts=0, brake_s=0.20, on_tick=None,
+                             tail_s=0.0, tail_pwm=None, on_tail=None):
+            cpm = 12 * 3952 / 33 * 1000 / (math.pi * 70)
+            goal = abs(counts)
+            done = 0
+            cur_heading = heading
+            steps = 4 if on_tick is not None else 1
+            for s in range(1, steps + 1):
+                target_done = goal if s == steps else round(goal * s / steps)
+                step_counts = max(0, target_done - done)
+                done = target_done
+                sim.yaw_deg = cur_heading
+                ds_m = step_counts / cpm
+                th = math.radians(cur_heading)
+                sim.x += ds_m * math.cos(th)
+                sim.y += ds_m * math.sin(th)
+                push_frames()
+                guard()
+                if on_tick is not None:
+                    updated = on_tick(0.1 * s, (done, done), goal, cur_heading)
+                    if updated is not None:
+                        goal, cur_heading = updated
+                        if done >= goal:
+                            break
+            if tail_s > 0 and (on_tail is None or on_tail() is not False):
+                tail_counts = round(tail_s * 0.13 * cpm)
+                done += tail_counts
+                ds_m = tail_counts / cpm
+                th = math.radians(cur_heading)
+                sim.x += ds_m * math.cos(th)
+                sim.y += ds_m * math.sin(th)
+                push_frames()
+                guard()
+            sim.events.append(("drive_counts", counts, fast_pwm, tail_s, tail_pwm))
+            return (done, done)
+
+        def fake_timed_drive(_robot, _yaw, heading, duration, limit, _pwm, guard):
+            sim.events.append(("timed_drive", duration, limit))
+            guard()
+            return (-500, -500)
+
+        robot = FakeRobot()
+        nano = FakeNano()
+        yaw = FakeYaw()
+        runner = vision_pickup.VisionPickup(robot, nano, config, vp_cfg, view, yaw, nano.latest)
+
+        def run():
+            push_frames()
+            with patch("vision_pickup.time.sleep", side_effect=push_frames), \
+                 patch("timed_pickup.time.sleep", side_effect=push_frames), \
+                 patch("vision_pickup.turn_to", side_effect=fake_turn), \
+                 patch("vision_pickup.count_drive", side_effect=fake_count_drive), \
+                 patch("vision_pickup.timed_drive", side_effect=fake_timed_drive):
+                runner.run()
+
+        return runner, sim, view, run
+
+    def test_360_scan_centers_approaches_blind_grasps_and_returns_to_origin(self):
+        # Target at 60 deg, ~0.55 m away -> invisible at 0 and 25 deg, seen off-center at 50 deg.
+        tx = 0.55 * math.cos(math.radians(60))
+        ty = 0.55 * math.sin(math.radians(60))
+        runner, sim, view, run = self._make_harness((tx, ty))
+        run()
+        stages = [e["stage"] for e in view.events]
+        for expected in ("Searching", "Target_locked", "Aligning",
+                         "Handoff", "Final_approach", "Contact", "Lift_up",
+                         "Hold_released", "U_turn", "Returning", "Jaw_open", "Complete"):
+            self.assertIn(expected, stages)
+        self.assertLess(math.hypot(runner.x_m, runner.y_m), 0.02)
+        self.assertIn(("gripper", 0), sim.events)
+        self.assertEqual(("gripper", 550), [e for e in sim.events if e[0] == "gripper"][-1])
+        drives = [e for e in sim.events if e[0] == "drive_counts"]
+        self.assertEqual(2, len(drives))  # Single seamless outbound drive + return (no stop-and-go)
+        self.assertEqual(140, drives[0][2])  # Far approach accelerates to fast_pwm and rolls through
+        self.assertAlmostEqual(0.7, drives[0][3])  # Slow 0.7 s blind tail finish
+        self.assertEqual(80, drives[0][4])
+        self.assertEqual(140, drives[1][2])  # Long return uses accel/decel fast_pwm
+
+    def test_count_drive_transitions_smoothly_to_slow_tail_without_stopping(self):
+        outputs = []
+
+        class FakeRobot:
+            def steer(self, control, _guard):
+                for elapsed, counts in ((0.0, (0, 0)), (0.2, (100, 100)),
+                                        (0.3, (100, 100)), (0.99, (500, 500)),
+                                        (1.06, (500, 500))):
+                    out = control(elapsed, counts)
+                    if out is not None:
+                        outputs.append(out)
+                return (500, 500)
+
+        class FakeYaw:
+            angle = 0.0
+            def check_update_timing(self): pass
+            def reset_update_timing(self): pass
+            def feedback_rate(self): return 50.0
+
+        tail_events = []
+        timed_pickup.count_drive(
+            FakeRobot(), FakeYaw(), 0.0, 100, 100, lambda: None,
+            brake_s=0.05, tail_s=0.7, tail_pwm=80, on_tail=lambda: tail_events.append("tail") or True,
+        )
+        self.assertEqual(["tail"], tail_events)
+        self.assertEqual([(100, 100), (80, 80), (80, 80), (0, 0)], outputs)
+
+    def test_single_target_allows_bottom_clipped_close_cup(self):
+        color = np.zeros((120, 160, 3), np.uint8)
+        depth = np.full((120, 160), 900, np.uint16)
+        color[85:120, 60:100] = (0, 125, 255)
+        depth[85:120, 60:100] = 270
+        single_cfg = vision_settings({"single_target": True})
+        res = detect(color, depth, 0.001,
+                     lambda pixel, z: ((pixel[0] - 80) * z / 100, 0, z), single_cfg)
+        self.assertEqual("target", res.code)
+        self.assertAlmostEqual(0.27, res.xyz[2])
+
+    def test_ease_grip_backs_off_stall_pressure_without_reopening(self):
+        events = []
+
+        class FakeGripRobot:
+            def axis(self, name, pulse, _guard):
+                events.append((name, pulse))
+
+        class FakeGripNano:
+            def __init__(self):
+                self.readings = iter([228])
+
+            def jaw_sample(self, _seconds, _guard):
+                return next(self.readings)
+
+        relaxed = timed_pickup.ease_grip(
+            FakeGripRobot(), FakeGripNano(), 550, 102, 1162, 230, 230, lambda: None
+        )
+        self.assertEqual(228, relaxed)
+        self.assertEqual([("gripper", 1124)], events)
+
+    def test_count_drive_accel_and_decel_profile(self):
+        outputs = []
+
+        class FakeRobot:
+            def steer(self, control, _guard):
+                for elapsed, counts in ((0.0, (0, 0)), (0.35, (400, 400)),
+                                        (0.60, (1500, 1500)), (0.90, (2000, 2000)),
+                                        (1.15, (2000, 2000))):
+                    out = control(elapsed, counts)
+                    if out is not None:
+                        outputs.append(out)
+                return (2000, 2000)
+
+        class FakeYaw:
+            angle = 0.0
+            def check_update_timing(self): pass
+            def reset_update_timing(self): pass
+            def feedback_rate(self): return 50.0
+
+        timed_pickup.count_drive(FakeRobot(), FakeYaw(), 0.0, 2000, 100, lambda: None,
+                                 fast_pwm=140, decel_counts=1000)
+        self.assertEqual([(100, 100), (140, 140), (120, 120), (0, 0)], outputs)
+
+    def test_turn_to_fine_tolerance_actuates_sub_2_deg_trim(self):
+        outputs = []
+
+        class FakeRobot:
+            def steer(self, control, _guard):
+                out = control(0.0, (0, 0))
+                outputs.append(out)
+                yaw.angle = 1.7
+                outputs.append(control(0.05, (-10, 10)))
+                return (-10, 10)
+
+        class FakeYaw:
+            angle = 0.0
+            velocity = 0.0
+            def check_update_timing(self): pass
+            def reset_update_timing(self): pass
+            def feedback_rate(self): return 50.0
+
+        yaw = FakeYaw()
+        timed_pickup.turn_to(FakeRobot(), yaw, 1.7, 500, lambda: None, tol_deg=1.4, min_pwm=50)
+        self.assertEqual([(-50, 50), (0, 0)], outputs)
+
+    def test_single_target_mode_picks_dominant_candidate(self):
+        color = np.zeros((120, 160, 3), np.uint8)
+        depth = np.full((120, 160), 900, np.uint16)
+        color[49:79, 25:55] = (0, 125, 255)
+        depth[49:79, 25:55] = 425
+        color[55:75, 95:115] = (0, 125, 255)
+        depth[55:75, 95:115] = 520
+        single_cfg = vision_settings({"single_target": True})
+        res = detect(color, depth, 0.001,
+                     lambda pixel, z: ((pixel[0] - 80) * z / 100, 0, z), single_cfg)
+        self.assertEqual("target", res.code)
+        self.assertAlmostEqual(0.425, res.xyz[2])
+
+    def test_wait_for_button_supports_custom_runner_and_state_callback(self):
+        states = []
+        calls = []
+        counters = iter([2, 3])
+        args = type("Args", (), {"nano": __file__})()
+
+        class FakeLock:
+            pass
+
+        class StopLoop(BaseException):
+            pass
+
+        def run_once():
+            calls.append("run")
+
+        def on_state(stage, detail):
+            states.append((stage, detail))
+            if stage == "Complete":
+                raise StopLoop()
+
+        fake_smbus = type("SmbusMod", (), {
+            "SMBus": staticmethod(lambda _bus: contextlib.nullcontext()),
+            "i2c_msg": object(),
+        })
+        fake_fcntl = type("FcntlMod", (), {
+            "LOCK_EX": 2, "LOCK_NB": 4, "LOCK_UN": 8,
+            "flock": staticmethod(lambda *_a: None),
+        })
+        import sys
+        with patch.dict(sys.modules, {"fcntl": fake_fcntl, "smbus2": fake_smbus}), \
+             patch("timed_pickup.Path.read_text", return_value="boot-test\n"), \
+             patch("timed_pickup.button_presses", side_effect=lambda *_a: next(counters)), \
+             patch("timed_pickup.record_button"), \
+             patch("timed_pickup.time.sleep"):
+            with self.assertRaises(StopLoop):
+                timed_pickup.wait_for_button(
+                    args, {}, FakeLock(),
+                    run_once=run_once, on_state=on_state, label="vision pickup",
+                )
+        self.assertEqual(["run"], calls)
+        self.assertEqual(["Ready", "Start", "Complete"], [s[0] for s in states])
+
+    def test_aborts_when_360_scan_finds_no_target(self):
+        _runner, sim, _view, run = self._make_harness((0.5, 0.0), no_target=True)
+        with self.assertRaisesRegex(DemoError, "360-degree scan"):
+            run()
+        self.assertFalse(any(e[0] == "drive_counts" for e in sim.events))
+
+    def test_turns_right_immediately_without_full_360_when_target_on_right(self):
+        # Target at -15 deg (to the right of start heading), ~0.45 m away.
+        tx = 0.45 * math.cos(math.radians(-15))
+        ty = 0.45 * math.sin(math.radians(-15))
+        _runner, sim, view, run = self._make_harness((tx, ty))
+        run()
+        turns = [e[1] for e in sim.events if e[0] == "turn"]
+        self.assertLess(turns[0], 0.0)  # First turn goes right (negative yaw) immediately
+        self.assertTrue(any("RIGHT" in e["detail"] for e in view.events))
+
+
+class VisionTest(unittest.TestCase):
+    def setUp(self):
+        self.color = np.zeros((120, 160, 3), np.uint8)
+        self.depth = np.full((120, 160), 900, np.uint16)
+        self.cfg = vision_settings({})
+        # Orange cube on the left. The background and other areas have a
+        # valid but different depth.
+        self.color[49:79, 25:55] = (0, 125, 255)
+        self.depth[49:79, 25:55] = 425
+        self.depth[49:79, 25:28] = 900
+
+    def detect(self):
+        return detect(self.color, self.depth, 0.001,
+                      lambda pixel, z: ((pixel[0] - 80) * z / 100, 0, z), self.cfg)
+
+    def test_measure_inside_orange_mask(self):
+        result = self.detect()
+        self.assertEqual("target", result.code)
+        self.assertAlmostEqual(0.425, result.xyz[2])
+        self.assertLess(result.xyz[0], 0)
+        self.assertGreater(result.samples, 100)
+        self.color[:] = 0
+        self.assertEqual("target_absent", self.detect().code)
+
+    def test_missing_depth_and_ambiguous_colour(self):
+        self.depth[49:79, 25:55] = 0
+        self.assertEqual("invalid_target_depth", self.detect().code)
+        self.depth[49:79, 25:55] = 425
+        self.color[49:79, 85:115] = (0, 125, 255)
+        self.depth[49:79, 85:115] = 2500
+        self.assertEqual("target", self.detect().code)
+        self.depth[49:79, 85:115] = 900
+        self.assertEqual("ambiguous_target", self.detect().code)
+
+    def test_clipped_and_misaligned(self):
+        self.color[:] = 0
+        self.color[49:79, :30] = (0, 125, 255)
+        self.assertEqual("target_clipped", self.detect().code)
+        self.assertEqual("incomplete_rgbd",
+                         detect(self.color, self.depth[:, :120], 0.001, None, self.cfg).code)
+
+    def test_calibration_fit(self):
+        camera = np.array([[0.1, 0, 0.4], [-0.1, 0, 0.3], [0.1, 0.06, 0.3],
+                           [-0.16, 0.06, 0.42], [0.06, 0.1, 0.3], [-0.1, 0.1, 0.45]])
+        rotation = np.array([[0, 0, 1], [-1, 0, 0], [0, -1, 0]])
+        translation = [0.1, -0.05, 0.3]
+        body = camera @ rotation.T + translation
+        fitted, offset, errors = fit_camera_to_body(camera, body)
+        np.testing.assert_allclose(rotation, fitted, atol=1e-10)
+        np.testing.assert_allclose(translation, offset, atol=1e-10)
+        self.assertLess(max(errors), 1e-10)
+
+
+class FakeRobot:
+    def __init__(self):
+        self.events = []
+        self.jaw = CALIBRATION["gripper_open_us"]
+        self.blind = False
+        self.excess = False
+
+    def axis(self, name, pulse, guard=None):
+        if guard:
+            guard()
+        self.events.append((name, pulse))
+        if name == "gripper":
+            self.jaw = pulse
+        if name == "lift":
+            self.blind = pulse == CALIBRATION["lift_down_us"]
+
+    def move(self, left, right, pwm, guard, *, progress=None):
+        guard()
+        self.events.append(("move", left, right, pwm))
+        if progress:
+            progress(left * 3 if self.excess else left, right)
+        return left, right
+
+
+class FakeNano:
+    def __init__(self, robot, blocked=True):
+        self.robot = robot
+        self.blocked = blocked
+        self.disconnected = False
+
+    def latest(self, timeout=0):
+        if self.disconnected:
+            raise FeedbackError("Fresh Nano feedback is missing")
+        actual = min(800, max(350, 800 + (self.robot.jaw - 1700) * 0.75))
+        return (400, 400, max(actual, 620) if self.blocked else actual)
+
+    def refresh(self, timeout):
+        return self.latest(timeout)
+
+    def jaw_sample(self, seconds, guard=None):
+        if guard:
+            guard()
+        return self.latest()[2]
+
+
+class Scene(View):
+    def __init__(self, robot):
+        super().__init__()
+        self.robot = robot
+
+    def current(self):
+        stamp = time.monotonic()
+        return stamp, (Observation("target_absent") if self.robot.blind
+                       else Observation("target", (0.06, 0.0, 0.50)))
+
+    def report(self, stage, detail, **extra):
+        self.stage = stage
+        self.events.append({"stage": stage, "detail": detail, **extra})
+
+    def gripper(self, code, **values):
+        self.grip = {"event": code, **values}
+        self.events.append(self.grip)
+
+
+class SimulatedPickup(Pickup):
+    def __init__(self, robot, nano):
+        geometry = Geometry(np.eye(3), np.zeros(3), np.array([0.21, 0.0, 0.025]), 0)
+        super().__init__(robot, nano, CALIBRATION, geometry, AUTO, Scene(robot))
+        self.world_cube = (0.52, 0.065, 0.025)
+        self.measurements = 0
+        self.lost_after = None
+
+    def stable(self, after, timeout=1.15, allow_absent=False):
+        self.measurements += 1
+        if self.measurements == 1:
+            return None  # Find it on the first search turn.
+        if self.lost_after is not None and self.measurements > self.lost_after:
+            raise DemoError("Target lost or unreliable before handoff: target_absent")
+        return time.monotonic(), np.asarray(self.pose.body(self.world_cube))
+
+    def settle(self, seconds, guard):
+        guard()
+
+
+class ProtocolTest(unittest.TestCase):
+    def test_external_stop_is_not_a_motion_acknowledgement(self):
+        robot = Robot.__new__(Robot)
+        robot.seq = 67
+        robot.require_auto = True
+        statuses = iter([(67, 2, 0, 0, 0), (255, 2, 0, 0, 0)])
+        robot.status = lambda: next(statuses)
+        robot.send = lambda *_: 68
+        with self.assertRaisesRegex(DemoError, "interrupted"):
+            robot.motion(1, 40, 40, 160)
+
+    def test_zero_pulse_requires_d8_and_button_presses_accepts_d7_d8(self):
+        robot = Robot.__new__(Robot)
+        robot.signature = BUTTON_SIGNATURE
+        with self.assertRaisesRegex(DemoError, "D8"):
+            robot.axis("gripper", 0)
+        calls = []
+        robot.signature = RELEASE_SIGNATURE
+        robot.motion = lambda op, idx, pulse, guard=None: calls.append((op, idx, pulse))
+        robot.axis("gripper", 0)
+        robot.axis("pitch", 2200)
+        self.assertEqual([(2, 2, 0), (2, 0, 2200)], calls)
+
+        class FakeMsg:
+            @staticmethod
+            def read(_addr, length):
+                return bytearray([RELEASE_SIGNATURE] + [0] * (length - 2) + [7])
+
+        class FakeBus:
+            @staticmethod
+            def i2c_rdwr(_req):
+                pass
+
+        self.assertEqual(7, button_presses(FakeBus(), FakeMsg()))
+
+
+class TimedPickupReleaseTest(unittest.TestCase):
+    def _run_timed(self, passive_jaw_after_release, initial_adc=(444, 434, 80), close_limit=None):
+        config = {
+            "wheel_diameter_mm": 70,
+            "lift_down_us": 1680,
+            "lift_up_us": 1850,
+            "pitch_pickup_us": 1700,
+            "pitch_up_us": 1900,
+            "gripper_open_us": 550,
+            "gripper_open_adc": 102,
+        }
+        if close_limit is not None:
+            config["gripper_close_limit_us"] = close_limit
+
+        class FakeTimedRobot:
+            def __init__(self):
+                self.signature = RELEASE_SIGNATURE
+                self.seq = 0
+                self.events = []
+                self.lift_pwm = 0
+                self.pitch_pwm = 0
+                self.jaw_pwm = 0
+
+            def axis(self, name, pulse, guard=None):
+                if guard:
+                    guard()
+                self.events.append((name, pulse))
+                if name == "lift":
+                    self.lift_pwm = pulse
+                elif name == "pitch":
+                    self.pitch_pwm = pulse
+                elif name == "gripper":
+                    self.jaw_pwm = pulse
+
+            def steer(self, control, guard):
+                guard()
+                self.events.append(("steer", yaw.angle))
+                return (1000, 1000)
+
+        class FakeYaw:
+            def __init__(self):
+                self.angle = 0.0
+                self.velocity = 0.0
+
+            def check_update_timing(self):
+                pass
+
+            def reset_update_timing(self):
+                pass
+
+            def feedback_rate(self):
+                return 50.0
+
+        class FakeTimedNano:
+            def __init__(self, robot):
+                self.robot = robot
+                self.grasped = False
+
+            def current(self):
+                if self.robot.lift_pwm == 0:
+                    lift = initial_adc[1]
+                elif self.robot.lift_pwm == 1850:
+                    lift = 480
+                else:
+                    lift = 434
+                if self.robot.pitch_pwm == 0:
+                    pitch = initial_adc[0]
+                elif self.robot.pitch_pwm == 1900:
+                    pitch = 480
+                else:
+                    pitch = 444
+                if self.robot.jaw_pwm >= 890:
+                    self.grasped = True
+                if self.robot.jaw_pwm == 550:
+                    self.grasped = False
+                    jaw = 102
+                elif self.robot.jaw_pwm == 0:
+                    jaw = passive_jaw_after_release if self.grasped else initial_adc[2]
+                elif self.robot.jaw_pwm >= 890:
+                    jaw = 195
+                else:
+                    jaw = min(195, round(102 + (self.robot.jaw_pwm - 550) * 0.25))
+                return (pitch, lift, jaw)
+
+            def jaw_sample(self, seconds, guard=None):
+                if guard:
+                    guard()
+                return self.current()[2]
+
+        robot = FakeTimedRobot()
+        nano = FakeTimedNano(robot)
+        yaw = FakeYaw()
+
+        def guard():
+            return nano.current()
+
+        with patch("timed_pickup.time.sleep"), \
+             patch("timed_pickup.timed_drive", side_effect=lambda _r, _y, h, _d, cnt, _p, g: (g(), (1000 if cnt > 0 else -500, 1000 if cnt > 0 else -500))[1]), \
+             patch("timed_pickup.turn_to", return_value=180.0):
+            timed_pickup.pickup_with_heading(robot, nano, config, 100, yaw, guard, None, None, False)
+        return robot.events
+
+    def test_releases_gripper_pwm_after_lift_and_reopens_on_unload(self):
+        events = self._run_timed(passive_jaw_after_release=182)
+        lift_idx = events.index(("lift", 1850))
+        release_idx = events.index(("gripper", 0))
+        open_idx = len(events) - 1 - events[::-1].index(("gripper", 550))
+        self.assertGreater(release_idx, lift_idx)
+        self.assertGreater(open_idx, release_idx)
+
+    def test_stops_if_jaw_slips_open_on_pwm_release(self):
+        with self.assertRaisesRegex(DemoError, "slipped"):
+            self._run_timed(passive_jaw_after_release=115)
+
+    def test_auto_homes_sagged_arm_and_closed_jaw_at_startup(self):
+        events = self._run_timed(passive_jaw_after_release=182, initial_adc=(475, 353, 155))
+        self.assertEqual(events[:3], [("pitch", 1700), ("lift", 1680), ("gripper", 550)])
+
+    def test_respects_configured_close_limit(self):
+        with self.assertRaisesRegex(DemoError, "closure range"):
+            self._run_timed(passive_jaw_after_release=182, close_limit=720)
+
+
+class MotionTest(unittest.TestCase):
+    def setUp(self):
+        self.robot = FakeRobot()
+        self.nano = FakeNano(self.robot)
+        self.pickup = SimulatedPickup(self.robot, self.nano)
+
+    def test_all_steps_when_the_arm_occludes_the_cube(self):
+        self.pickup.run()
+        states = [e.get("stage") for e in self.pickup.view.events]
+        expected = iter(states)
+        for stage in ("Searching", "Aligning", "Handoff", "Lowering_arm", "Opening_gripper",
+                      "Final_approach", "Closing_gripper", "Tilting", "Lifting", "U_turn",
+                      "Returning", "Complete"):
+            self.assertIn(stage, expected)
+        self.assertTrue(any(e.get("event") == "suspected_contact" for e in self.pickup.view.events))
+        self.assertLess(math.hypot(self.pickup.pose.x, self.pickup.pose.y), AUTO["return_tolerance_m"])
+        nudges = [e for e in self.robot.events if e[0] == "move" and e[-1] == CALIBRATION["nudge_pwm"]]
+        self.assertEqual(1, len(nudges))
+
+    def test_early_target_loss_stops_before_arm_lowering(self):
+        self.pickup.lost_after = 3
+        with self.assertRaisesRegex(DemoError, "lost or unreliable"):
+            self.pickup.run()
+        self.assertNotIn(("lift", CALIBRATION["lift_down_us"]), self.robot.events)
+        self.assertFalse(any(e[0] == "move" and e[-1] == CALIBRATION["nudge_pwm"]
+                             for e in self.robot.events))
+
+    def test_excess_travel_stops_before_closing(self):
+        self.robot.excess = True
+        with self.assertRaisesRegex(DemoError, "braking limit"):
+            self.pickup.run()
+        self.assertNotEqual("Closing_gripper", self.pickup.view.stage)
+
+    def test_fails_before_nudging_if_jaws_cannot_open(self):
+        original = self.nano.jaw_sample
+
+        def jammed(seconds, guard=None):
+            if self.robot.blind:
+                return 700
+            return original(seconds, guard)
+
+        self.nano.jaw_sample = jammed
+        with self.assertRaisesRegex(DemoError, "calibrated open position"):
+            self.pickup.run()
+        self.assertEqual("open_position_mismatch", self.pickup.view.grip["event"])
+        self.assertFalse(any(e[0] == "move" and e[-1] == CALIBRATION["nudge_pwm"]
+                             for e in self.robot.events))
+
+    def test_grasp_empty_and_feedback_loss_are_distinct(self):
+        self.nano.blocked = False
+        grasp = Grasp(self.robot, self.nano, CALIBRATION, notify=self.pickup.view.gripper)
+        with self.assertRaisesRegex(DemoError, "empty close"):
+            grasp.close()
+        self.assertEqual("empty_grasp", self.pickup.view.grip["event"])
+        self.nano.disconnected = True
+        with self.assertRaises(FeedbackError):
+            grasp.close()
+        self.assertEqual("feedback_lost", self.pickup.view.grip["event"])
+
+    def test_saturated_feedback_is_rejected_before_motion(self):
+        with self.assertRaisesRegex(FeedbackError, "pitch, gripper"):
+            check_feedback((0, 543, 1023))
+        check_feedback((240, 543, 932))
+
+    def test_undervoltage_prevents_motion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            alarm = Path(directory) / "in0_lcrit_alarm"
+            alarm.write_text("1\n")
+            self.pickup.voltage_alarm = alarm
+            with self.assertRaisesRegex(DemoError, "undervoltage"):
+                self.pickup.run()
+            self.assertEqual([], self.robot.events)
+            alarm.write_text("0\n")
+            check_voltage(alarm)
+
+    def test_encoder_pose(self):
+        pose = Pose()
+        pose.integrate(0.3, 0.3, 0.14)
+        pose.integrate(-math.pi * 0.07, math.pi * 0.07, 0.14)
+        pose.integrate(0.3, 0.3, 0.14)
+        self.assertAlmostEqual(0.0, pose.x)
+        self.assertAlmostEqual(0.0, pose.y)
+
+
+
+class StraightDemoTest(unittest.TestCase):
+    def setUp(self):
+        self.robot = FakeRobot()
+        self.nano = FakeNano(self.robot)
+        self.config = dict(CALIBRATION, approach_cm=20, retreat_cm=4)
+
+    @patch("builtins.input", return_value="")
+    @patch("robot.time.sleep")
+    def test_pickup_return_and_release_order(self, _sleep, _start):
+        move = self.robot.move
+
+        def encoder_feedback(left, right, pwm, guard, *, progress=None):
+            counts = move(left, right, pwm, guard, progress=progress)
+            return (left + 5, right + 8) if left > 0 else counts
+
+        with patch.object(self.robot, "move", side_effect=encoder_feedback):
+            run_straight_demo(self.robot, self.nano, self.config, voltage_alarm=None)
+        tilt = self.robot.events.index(("pitch", self.config["pitch_up_us"]))
+        lift = self.robot.events.index(("lift", self.config["lift_up_us"]))
+        self.assertEqual(lift, tilt + 2)
+        self.assertEqual("gripper", self.robot.events[tilt + 1][0])
+        open_pulse = self.config["gripper_open_us"]
+        initial_pressure = abs(self.robot.events[tilt - 1][1] - open_pulse)
+        hold_pressure = abs(self.robot.events[tilt + 1][1] - open_pulse)
+        self.assertLessEqual(hold_pressure, initial_pressure)
+        stages = [e for e in self.robot.events if e[0] != "gripper" or e[1] == open_pulse]
+        forward = encoder_counts(20)
+        retreat = encoder_counts(4)
+        self.assertEqual(stages, [
+            ("pitch", self.config["pitch_pickup_us"]),
+            ("lift", self.config["lift_down_us"]),
+            ("gripper", open_pulse),
+            ("move", forward, forward, 180),
+            ("pitch", self.config["pitch_up_us"]),
+            ("lift", self.config["lift_up_us"]),
+            ("move", -forward - 5, -forward - 8, 180),
+            ("lift", self.config["lift_down_us"]),
+            ("pitch", self.config["pitch_pickup_us"]),
+            ("gripper", open_pulse),
+            ("move", -retreat, -retreat, 180),
+        ])
+
+    @patch("builtins.input", return_value="")
+    @patch("robot.time.sleep")
+    def test_confirms_contact_at_same_pulse_then_relaxes_using_tilted_position(self, _sleep, _start):
+        self.config["hold_extra_us"] = 10
+        readings = []
+        read_jaw = self.nano.jaw_sample
+
+        def sample(seconds, guard):
+            pitch = self.robot.events[-1][0] == "pitch"
+            adc = read_jaw(seconds, guard)
+            if pitch:
+                adc += 8  # In this fixture a larger ADC means the jaws opened.
+            readings.append((len(self.robot.events), self.robot.jaw, adc, seconds))
+            return adc
+
+        with patch.object(self.nano, "jaw_sample", side_effect=sample):
+            run_straight_demo(self.robot, self.nano, self.config, voltage_alarm=None)
+
+        tilt = self.robot.events.index(("pitch", self.config["pitch_up_us"]))
+        closing_samples = [sample for sample in readings if sample[0] == tilt]
+        self.assertEqual(2, len(closing_samples))
+        self.assertEqual(closing_samples[0], closing_samples[1])
+        self.assertEqual(0.05, closing_samples[0][3])
+        self.assertGreater(abs(self.robot.events[tilt - 1][1] - self.robot.events[tilt - 2][1]), 25)
+
+        (_, _, tilted_adc, _) = next(sample for sample in readings if sample[0] == tilt + 1)
+        self.assertEqual(628, tilted_adc)
+        self.assertEqual(("gripper", 1461), self.robot.events[tilt + 1])
+
+    @patch("builtins.input", return_value="")
+    @patch("robot.time.sleep")
+    def test_empty_grasp_aborts_before_pitch_or_return(self, _sleep, _start):
+        self.nano.blocked = False
+        with self.assertRaisesRegex(DemoError, "empty close"):
+            run_straight_demo(self.robot, self.nano, self.config, voltage_alarm=None)
+        self.assertNotIn(("pitch", self.config["pitch_up_us"]), self.robot.events)
+        self.assertEqual(1, sum(e[0] == "move" for e in self.robot.events))
+
+    @patch("builtins.input", return_value="")
+    @patch("robot.time.sleep")
+    def test_closure_limit_reopens_when_contact_is_unconfirmed(self, _sleep, _start):
+        self.nano.blocked = False
+        self.config["gripper_close_limit_us"] = 1450
+        with self.assertRaisesRegex(DemoError, "configured closure limit"):
+            run_straight_demo(self.robot, self.nano, self.config, voltage_alarm=None)
+        jaw_commands = [pulse for name, pulse, *args in self.robot.events if name == "gripper"]
+        self.assertEqual(1450, min(jaw_commands))
+        self.assertEqual(self.config["gripper_open_us"], jaw_commands[-1])
+        self.assertNotIn(("pitch", self.config["pitch_up_us"]), self.robot.events)
+
+    def test_undervoltage_stops_before_enter_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            alarm = Path(directory) / "in0_lcrit_alarm"
+            alarm.write_text("1\n", encoding="utf-8")
+            with patch("builtins.input") as start:
+                with self.assertRaisesRegex(DemoError, "undervoltage"):
+                    run_straight_demo(self.robot, self.nano, self.config, alarm)
+            start.assert_not_called()
+        self.assertEqual(self.robot.events, [])
+
+    def test_straight_calibration_uses_measured_directions_and_path_settings(self):
+        self.config.update(lift_down_us=1750, lift_up_us=1850,
+                           pitch_pickup_us=1650, pitch_up_us=1450)
+        for key in ("turn_track_mm", "turn_pwm", "nudge_pwm"):
+            self.config.pop(key)
+        with tempfile.TemporaryDirectory() as directory:
+            calibration = Path(directory) / "calibration.json"
+            calibration.write_text(json.dumps(self.config), encoding="utf-8")
+            self.assertEqual(4, read_calibration(calibration, mode="straight")["retreat_cm"])
+            self.config.pop("retreat_cm")
+            calibration.write_text(json.dumps(self.config), encoding="utf-8")
+            with self.assertRaisesRegex(DemoError, "retreat_cm"):
+                read_calibration(calibration, mode="straight")
+
+
+if __name__ == "__main__":
+    unittest.main()

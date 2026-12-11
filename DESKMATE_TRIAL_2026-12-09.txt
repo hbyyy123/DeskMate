@@ -1,0 +1,61 @@
+D6 run from startup through the final reverse (stop confirmed; exit status 1)
+STAGE initial jaw open: 550 us, passive 79 to 107 ADC
+STAGE initial: pitch/lift/jaw ADC = (437, 445, 107)
+HEADING target 0.0, final -0.4, peak error 0.8 degrees, slowest feedback interval 21.0 ms
+STAGE approach: 3 s forward, wheel counts (2976, 2937), STOP acknowledged
+JAW 584 us: 103 -> 110 ADC
+JAW 618 us: 110 -> 118 ADC
+JAW 652 us: 118 -> 128 ADC
+JAW 686 us: 128 -> 132 ADC
+JAW 720 us: 132 -> 142 ADC
+JAW 754 us: 142 -> 150 ADC
+JAW 788 us: 150 -> 159 ADC
+JAW 822 us: 159 -> 167 ADC
+JAW 856 us: 167 -> 167 ADC
+STAGE contact: repeatable jaw plateau at 856 us and 168 ADC
+STAGE hold eased: 856 to 818 us, jaw ADC 168 to 164
+STAGE wrist up: 1900 us, pitch ADC 473
+STAGE lift up: 1850 us, pitch/lift/jaw ADC (481, 463, 164)
+TURN final 179.2 degrees, slowest feedback interval 20.2 ms
+STAGE U-turn: 180 degree target, gyroscope measured 179.2 degrees
+HEADING target 180.0, final 180.4, peak error 0.9 degrees, slowest feedback interval 20.3 ms
+STAGE return: 3 s forward, wheel counts (3128, 3105), STOP acknowledged
+STAGE lift restored: 1728 us, lift ADC 444, initial 445
+STAGE jaw open: 550 us, jaw ADC 106
+STAGE wrist restored: 1730 us, pitch ADC 439, initial 437
+STOP: Continuous steering was interrupted
+
+D6 carry-ready validation (completed, exit status 0)
+STAGE initial: pitch/lift/jaw ADC = (444, 445, 106)
+HEADING target 0.0, final -1.1, peak error 1.5 degrees, slowest feedback interval 21.0 ms
+STAGE approach: 3 s forward, wheel counts (2963, 2913), STOP acknowledged
+JAW 584 us: 106 -> 112 ADC
+JAW 618 us: 112 -> 122 ADC
+JAW 652 us: 122 -> 125 ADC
+JAW 686 us: 125 -> 137 ADC
+JAW 720 us: 137 -> 143 ADC
+JAW 754 us: 143 -> 151 ADC
+JAW 788 us: 151 -> 160 ADC
+JAW 822 us: 160 -> 165 ADC
+JAW 856 us: 165 -> 171 ADC
+JAW 890 us: 171 -> 174 ADC
+JAW 924 us: 176 -> 177 ADC
+STAGE contact: repeatable jaw plateau at 924 us and 177 ADC
+STAGE wrist up: 1900 us, pitch ADC 474
+STOP: Lift did not rise to the carry position: (475, 457, 180)
+STAGE initial: pitch/lift/jaw ADC = (444, 445, 106)
+STAGE resume lift: existing carry pose (477, 478, 191), heading reference -1.1
+STAGE lift up: 1850 us, pitch/lift/jaw ADC (478, 478, 193)
+STAGE hold eased: 924 to 906 us, jaw ADC 193 to 191
+STOP: Jaw position 175 ADC left the holding range (179, 205)
+STAGE initial: pitch/lift/jaw ADC = (444, 445, 106)
+STAGE carry ready: jaw command retained; pitch/lift/jaw ADC (476, 476, 173)
+TURN final 179.4 degrees, slowest feedback interval 20.4 ms
+STAGE U-turn: 180 degree target, gyroscope measured 179.4 degrees
+HEADING target 180.0, final 178.4, peak error 1.6 degrees, slowest feedback interval 20.6 ms
+STAGE return: 3 s forward, wheel counts (3034, 2993), STOP acknowledged
+STAGE lift restored: 1746 us, lift ADC 447, initial 445
+STAGE jaw open: 550 us, jaw ADC 100
+STAGE wrist restored: 1751 us, pitch ADC 440, initial 444
+HEADING target 180.0, final 181.6, peak error 1.7 degrees, slowest feedback interval 20.1 ms
+STAGE complete: 1 s reverse, wheel counts (-962, -910), STOP acknowledged

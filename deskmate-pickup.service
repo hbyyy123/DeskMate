@@ -1,0 +1,15 @@
+[Unit]
+Description=DeskMate Button A visual pickup
+
+[Service]
+Type=simple
+User=edison
+WorkingDirectory=/home/edison/deskmate-demo
+Environment=PYTHONPATH=/home/edison/deskmate-sdk/rsusb-preview-2.58.4
+ExecStart=/usr/bin/python3 -Bu /home/edison/deskmate-demo/vision_pickup.py --config calibration.json --wait-button
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target

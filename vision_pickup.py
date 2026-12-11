@@ -1,0 +1,657 @@
+#!/usr/bin/env python3
+"""Visual 360-degree search, handoff alignment, and gyro-guided pickup."""
+import argparse
+import contextlib
+import json
+import math
+import signal
+import time
+from collections import deque
+from pathlib import Path
+
+import numpy as np
+
+from deskauto import View, preview
+from deskvision import vision_settings
+from robot import (
+    RELEASE_SIGNATURE, STEERING_SIGNATURES, DemoError, Nano, Robot,
+    check_feedback, check_voltage, encoder_counts, pi_voltage_alarm,
+)
+from timed_pickup import (
+    calibrated_yaw, check_start_power, clamp, close_gently, count_drive, ease_grip,
+    pose_sample, restore_axis_adc, timed_drive, turn_to, wait_for_button,
+)
+
+DEFAULT_VISION_PICKUP = {
+    "handoff_z_m": 0.255,
+    "handoff_cam_x_m": 0.036,
+    "lateral_tolerance_m": 0.015,
+    "center_tolerance_m": 0.055,
+    "final_approach_cm": 10.0,
+    "final_approach_s": 0.7,
+    "final_pwm": 80,
+    "approach_step_cm": 10.0,
+    "fast_step_cm": 20.0,
+    "search_pwm": 62,
+    "search_direction": -1,
+    "max_outbound_cm": 120.0,
+    "return_tolerance_cm": 3.0,
+    "pwm": 100,
+    "fast_pwm": 140,
+    "fast_threshold_cm": 25.0,
+    "decel_distance_cm": 18.0,
+    "check_z_m": 0.29,
+}
+
+
+def nearest_heading(current_deg, desired_deg):
+    delta = (desired_deg - current_deg + 180) % 360 - 180
+    return current_deg + delta
+
+
+def vision_pickup_settings(raw):
+    overrides = raw.get("vision_pickup") or {}
+    if not isinstance(overrides, dict):
+        raise DemoError("vision_pickup must be a JSON object")
+    unknown = overrides.keys() - DEFAULT_VISION_PICKUP.keys()
+    if unknown:
+        raise DemoError("Unknown vision_pickup keys: " + ", ".join(sorted(unknown)))
+    cfg = {**DEFAULT_VISION_PICKUP, **overrides}
+    if not 0.08 <= cfg["handoff_z_m"] <= 0.80:
+        raise DemoError("vision_pickup.handoff_z_m must be in 0.08–0.80 m")
+    if not 0.003 <= cfg["lateral_tolerance_m"] <= cfg["center_tolerance_m"] <= 0.20:
+        raise DemoError("vision_pickup tolerances are invalid")
+    if not 1.0 <= cfg["final_approach_cm"] <= 30.0:
+        raise DemoError("vision_pickup.final_approach_cm must be in 1–30 cm")
+    if not 0.1 <= cfg["final_approach_s"] <= 2.5:
+        raise DemoError("vision_pickup.final_approach_s must be in 0.1–2.5 s")
+    if not 2.0 <= cfg["approach_step_cm"] <= cfg["fast_step_cm"] <= 35.0:
+        raise DemoError("vision_pickup step lengths are invalid")
+    if not 45 <= int(cfg["search_pwm"]) <= 100 or cfg["search_direction"] not in (-1, 1):
+        raise DemoError("vision_pickup search settings are invalid")
+    if not 20.0 <= cfg["max_outbound_cm"] <= 200.0:
+        raise DemoError("vision_pickup.max_outbound_cm must be in 20–200 cm")
+    if not 80 <= int(cfg["pwm"]) <= int(cfg["fast_pwm"]) <= 180:
+        raise DemoError("vision_pickup PWM values must satisfy 80 <= pwm <= fast_pwm <= 180")
+    if not 60 <= int(cfg["final_pwm"]) <= int(cfg["pwm"]):
+        raise DemoError("vision_pickup.final_pwm must be in 60..pwm")
+    if not 5.0 <= cfg["decel_distance_cm"] <= 60.0 or cfg["fast_threshold_cm"] < 5.0:
+        raise DemoError("vision_pickup speed transition distances are invalid")
+    if not cfg["handoff_z_m"] <= cfg["check_z_m"] <= 0.65:
+        raise DemoError("vision_pickup.check_z_m must be >= handoff_z_m and <= 0.65 m")
+    return cfg
+
+
+def wait_fresh_camera(view, *, max_age=0.35, timeout=18.0):
+    deadline = time.monotonic() + timeout
+    with view.ready:
+        while time.monotonic() < deadline:
+            if view.error:
+                raise DemoError(view.error)
+            if view.frames and time.monotonic() - view.frames[-1][0] < max_age:
+                return view.frames[-1]
+            view.ready.wait(timeout=0.10)
+    if view.error:
+        raise DemoError(view.error)
+    raise DemoError("Camera is not producing fresh synchronized frames")
+
+
+class VisionPickup:
+    def __init__(self, robot, nano, config, vp_cfg, view, yaw, feedback_guard):
+        self.robot = robot
+        self.nano = nano
+        self.config = config
+        self.vp = vp_cfg
+        self.view = view
+        self.yaw = yaw
+        self.feedback_guard = feedback_guard
+        self.diameter = config["wheel_diameter_mm"]
+        self.counts_per_m = (12 * 3952 / 33) * 1000 / (math.pi * self.diameter)
+        self.x_m = 0.0
+        self.y_m = 0.0
+        self.hold_range = None
+        self.drift_started = None
+
+    def guard(self):
+        sample = self.feedback_guard()
+        self.yaw.update()
+        return sample
+
+    def vision_guard(self):
+        sample = self.guard()
+        with self.view.ready:
+            if self.view.error:
+                raise DemoError(self.view.error)
+            if not self.view.frames or time.monotonic() - self.view.frames[-1][0] >= 1.0:
+                raise DemoError("Camera is not producing fresh synchronized frames")
+        return sample
+
+    def hold_guard(self):
+        sample = self.guard()
+        if self.hold_range[0] <= sample[2] <= self.hold_range[1]:
+            self.drift_started = None
+        elif self.drift_started is None:
+            self.drift_started = time.monotonic()
+        elif time.monotonic() - self.drift_started > 0.25:
+            raise DemoError(f"Jaw position {sample[2]} ADC left the holding range {self.hold_range}")
+        return sample
+
+    def stage(self, label, detail):
+        self.view.report(label, detail)
+
+    def acquire_target(self, after, *, count=5, timeout=1.4, allow_absent=False):
+        deadline = time.monotonic() + timeout
+        last_stamp = after
+        stable = deque(maxlen=count)
+        reason = "target_absent"
+        misses = 0
+        while time.monotonic() < deadline:
+            self.vision_guard()
+            with self.view.ready:
+                frames = [frame for frame in self.view.frames if frame[0] > last_stamp]
+                if not frames:
+                    self.view.ready.wait(timeout=0.04)
+                    continue
+            for stamp, obs in frames:
+                last_stamp = stamp
+                if time.monotonic() - stamp > 0.40:
+                    stable.clear()
+                    reason = "stale_frame"
+                    continue
+                if obs.xyz is None:
+                    reason = obs.code
+                    misses += 1
+                    if misses >= 2:
+                        stable.clear()
+                    continue
+                misses = 0
+                stable.append(obs.xyz)
+                if len(stable) == count:
+                    pts = np.asarray(stable, dtype=float)
+                    if np.max(np.ptp(pts, axis=0)) <= 0.03:
+                        return tuple(float(v) for v in np.median(pts, axis=0))
+                    reason = "unstable_target"
+                elif reason == "target_absent":
+                    reason = "insufficient_frames"
+        if allow_absent:
+            return None
+        raise DemoError(f"Target lost or unreliable: {reason}")
+
+    def turn_by(self, delta_deg, guard):
+        if abs(delta_deg) < 1.5:
+            return self.yaw.angle
+        limit = encoder_counts(max(12.0, abs(delta_deg) / 180.0 * 44.0 + 12.0), self.diameter)
+        return turn_to(self.robot, self.yaw, self.yaw.angle + delta_deg, limit, guard,
+                       tol_deg=1.4, min_pwm=50)
+
+    def drive_cm(self, cm, heading_deg, guard, *, check_pose=None, fast_pwm=None, brake_s=0.20,
+                 tail_s=0.0, tail_pwm=None, on_tail=None):
+        target = encoder_counts(cm, self.diameter)
+        if target == 0 and tail_s <= 0:
+            return (0, 0)
+        yaw_before = self.yaw.angle
+
+        def drive_guard():
+            sample = guard()
+            if check_pose is not None:
+                check_pose(sample)
+            return sample
+
+        decel_counts = encoder_counts(self.vp["decel_distance_cm"], self.diameter)
+        counts = count_drive(self.robot, self.yaw, heading_deg, target,
+                             int(self.vp["pwm"]), drive_guard,
+                             fast_pwm=int(fast_pwm) if fast_pwm is not None else None,
+                             decel_counts=decel_counts, brake_s=brake_s,
+                             tail_s=tail_s, tail_pwm=tail_pwm, on_tail=on_tail)
+        yaw_mid = math.radians((yaw_before + self.yaw.angle) / 2)
+        ds_m = ((counts[0] + counts[1]) / 2) / self.counts_per_m
+        self.x_m += ds_m * math.cos(yaw_mid)
+        self.y_m += ds_m * math.sin(yaw_mid)
+        with self.view.ready:
+            self.view.pose = (self.x_m, self.y_m, math.radians(self.yaw.angle))
+        return counts
+
+    def _latest_target_obs(self, max_age=0.25):
+        with self.view.ready:
+            if not self.view.frames:
+                return None
+            stamp, obs = self.view.frames[-1]
+        if time.monotonic() - stamp > max_age or obs.code != "target" or obs.xyz is None:
+            return None
+        return stamp, obs
+
+    def smooth_scan(self, check_pose):
+        """Continuously rotate up to 360 deg and settle cleanly once target is centered."""
+        start_yaw = self.yaw.angle
+        scan_dir = int(self.vp["search_direction"])
+        scan_pwm = int(self.vp["search_pwm"])
+        handoff_x = self.vp["handoff_cam_x_m"]
+        saw_target = False
+        target_yaw = start_yaw
+        stable_since = None
+
+        def steer(elapsed, counts):
+            nonlocal saw_target, target_yaw, stable_since
+            self.yaw.check_update_timing()
+            check_pose(self.feedback_guard())
+            if not saw_target and abs(self.yaw.angle - start_yaw) >= 365.0:
+                return None
+            if elapsed >= 22.0 or max(map(abs, counts)) > encoder_counts(100, self.diameter):
+                raise DemoError("360-degree scan exceeded travel or time limit")
+            latest = self._latest_target_obs(0.30)
+            obs = latest[1] if latest is not None else None
+            if not saw_target:
+                if obs is not None:
+                    err_deg = -math.degrees(math.atan2(obs.xyz[0] - handoff_x, max(obs.xyz[2], 0.05)))
+                    target_yaw = self.yaw.angle + err_deg
+                    saw_target = True
+                else:
+                    return -scan_pwm * scan_dir, scan_pwm * scan_dir
+            if obs is not None and abs(self.yaw.velocity) < 55:
+                err_deg = -math.degrees(math.atan2(obs.xyz[0] - handoff_x, max(obs.xyz[2], 0.05)))
+                target_yaw = self.yaw.angle + err_deg
+            else:
+                err_deg = target_yaw - self.yaw.angle
+            if abs(err_deg) <= 3.0:
+                if abs(self.yaw.velocity) > 8:
+                    stable_since = None
+                elif stable_since is None:
+                    stable_since = elapsed
+                elif elapsed - stable_since >= 0.15:
+                    return None
+                return 0, 0
+            stable_since = None
+            power = clamp(round(1.5 * abs(err_deg)), 45, 75)
+            direction = 1 if err_deg > 0 else -1
+            return -power * direction, power * direction
+
+        self.yaw.reset_update_timing()
+        self.robot.steer(steer, self.vision_guard)
+        return saw_target
+
+    def search_360(self, check_pose):
+        self.stage("Searching", "Smoothly scanning up to 360 degrees for unique target")
+        check_pose(self.vision_guard())
+        xyz = self.acquire_target(time.monotonic(), count=3, timeout=0.45, allow_absent=True)
+        if xyz is not None:
+            cam_x, _, cam_z = xyz
+            center_delta = -math.degrees(
+                math.atan2(cam_x - self.vp["handoff_cam_x_m"], max(cam_z, 0.05))
+            )
+            if abs(center_delta) > 3.0:
+                side = "LEFT" if center_delta > 0 else "RIGHT"
+                self.stage("Centering", f"Turning {side} {abs(center_delta):.1f} deg to center target")
+                self.turn_by(center_delta, self.vision_guard)
+        else:
+            if not self.smooth_scan(check_pose):
+                raise DemoError("No target found during 360-degree scan")
+        confirmed = self.acquire_target(time.monotonic(), count=3, timeout=0.9)
+        if abs(confirmed[0] - self.vp["handoff_cam_x_m"]) > self.vp["center_tolerance_m"]:
+            refine = -math.degrees(
+                math.atan2(confirmed[0] - self.vp["handoff_cam_x_m"], max(confirmed[2], 0.05))
+            )
+            side = "LEFT" if refine > 0 else "RIGHT"
+            self.stage("Centering", f"Refining {side} {abs(refine):.1f} deg")
+            self.turn_by(refine, self.vision_guard)
+            confirmed = self.acquire_target(time.monotonic(), count=3, timeout=0.9)
+        self.stage("Target_locked",
+                   f"Unique target centered at Z={confirmed[2]*100:.1f} cm, "
+                   f"offset={confirmed[0]*100:+.1f} cm")
+        return confirmed
+
+    def continuous_approach(self, xyz, check_pose):
+        """Drive at 50 Hz with gyro hold, check below check_z_m, then blind slow 0.7 s grasp finish."""
+        handoff_z = self.vp["handoff_z_m"]
+        check_z = self.vp["check_z_m"]
+        handoff_x = self.vp["handoff_cam_x_m"]
+        lat_tol = self.vp["lateral_tolerance_m"]
+        final_s = float(self.vp["final_approach_s"])
+        final_pwm = int(self.vp["final_pwm"])
+        max_outbound_m = self.vp["max_outbound_cm"] / 100.0
+        cam_x, _, cam_z = xyz
+        if cam_z < handoff_z - 0.08:
+            raise DemoError(f"Target too close for blind handoff: Z={cam_z*100:.1f} cm")
+
+        z_rem_cm = max(0.0, (cam_z - handoff_z) * 100.0)
+        if math.hypot(self.x_m, self.y_m) + z_rem_cm / 100.0 > max_outbound_m:
+            raise DemoError("Outbound travel limit reached before handoff")
+
+        goal_counts = encoder_counts(z_rem_cm, self.diameter)
+        max_counts = encoder_counts(
+            max(0.0, (max_outbound_m - math.hypot(self.x_m, self.y_m)) * 100.0),
+            self.diameter,
+        )
+        decel_counts = encoder_counts(self.vp["decel_distance_cm"], self.diameter)
+        fast_pwm = int(self.vp["fast_pwm"]) if z_rem_cm > self.vp["fast_threshold_cm"] else None
+        lat_err = cam_x - handoff_x
+        init_turn = clamp(-math.degrees(math.atan2(lat_err, max(cam_z, 0.12))), -10.0, 10.0)
+        heading = self.yaw.angle + (init_turn if abs(lat_err) > lat_tol else 0.0)
+
+        self.stage("Aligning", "Continuous 50 Hz gyro approach with live camera trim")
+        prev_counts = (0, 0)
+        prev_yaw = self.yaw.angle
+        last_stamp = 0.0
+        last_trim_at = -1.0
+        handoff_done = cam_z <= check_z
+        need_stop_turn_deg = 0.0
+        remaining_after_turn_cm = 0.0
+        tail_started = False
+
+        def drive_guard():
+            sample = self.feedback_guard()
+            self.yaw.update()
+            check_pose(sample)
+            return sample
+
+        def on_tick(elapsed, counts, cur_goal, cur_heading):
+            nonlocal prev_counts, prev_yaw, last_stamp, last_trim_at
+            nonlocal handoff_done, need_stop_turn_deg, remaining_after_turn_cm
+            ds_m = (((counts[0] - prev_counts[0]) + (counts[1] - prev_counts[1])) / 2) / self.counts_per_m
+            yaw_mid = math.radians((prev_yaw + self.yaw.angle) / 2)
+            self.x_m += ds_m * math.cos(yaw_mid)
+            self.y_m += ds_m * math.sin(yaw_mid)
+            prev_counts = counts
+            prev_yaw = self.yaw.angle
+            progress = (counts[0] + counts[1]) / 2
+
+            if handoff_done:
+                return cur_goal, cur_heading
+
+            latest = self._latest_target_obs(0.25)
+            new_goal, new_heading = cur_goal, cur_heading
+            if latest is not None and latest[0] > last_stamp:
+                last_stamp, obs = latest
+                obs_x, _, obs_z = obs.xyz
+                obs_rem_cm = max(0.0, (obs_z - handoff_z) * 100.0)
+                obs_err = obs_x - handoff_x
+                turn_deg = -math.degrees(math.atan2(obs_err, max(obs_z, 0.12)))
+
+                if obs_z <= check_z:
+                    handoff_done = True
+                    new_goal = min(max_counts, round(progress + encoder_counts(obs_rem_cm, self.diameter)))
+                    if abs(obs_err) > 0.032:
+                        need_stop_turn_deg = clamp(turn_deg, -20.0, 20.0)
+                        remaining_after_turn_cm = obs_rem_cm
+                        self.stage("Handoff",
+                                   f"At Z={obs_z*100:.1f} cm, offset={obs_x*100:+.1f} cm; pausing to correct")
+                        return round(progress), self.yaw.angle
+                    if abs(obs_err) > lat_tol:
+                        new_heading = self.yaw.angle + clamp(turn_deg * 0.8, -6.0, 6.0)
+                    self.stage("Handoff",
+                               f"Check at Z={obs_z*100:.1f} cm, offset={obs_x*100:+.1f} cm; rolling to slow grasp")
+                    return new_goal, new_heading
+
+                est_goal = round(progress + encoder_counts(max(1.0, obs_rem_cm), self.diameter))
+                new_goal = min(max_counts, max(round(progress + 5), est_goal))
+                if abs(obs_err) > lat_tol and elapsed - last_trim_at >= 0.22:
+                    new_heading = self.yaw.angle + clamp(turn_deg * 0.65, -5.0, 5.0)
+                    last_trim_at = elapsed
+            return new_goal, new_heading
+
+        def on_tail():
+            nonlocal tail_started, handoff_done
+            if abs(need_stop_turn_deg) >= 1.5:
+                return False
+            if not handoff_done:
+                handoff_done = True
+                self.stage("Handoff", "Reached approach distance; ignoring camera")
+            tail_started = True
+            self.stage("Final_approach", f"Slow blind gyro advance {final_s:.1f} s at PWM {final_pwm}")
+            return True
+
+        final_counts = count_drive(
+            self.robot, self.yaw, heading, goal_counts, int(self.vp["pwm"]),
+            drive_guard, fast_pwm=fast_pwm, decel_counts=decel_counts,
+            brake_s=0.05, on_tick=on_tick,
+            tail_s=final_s, tail_pwm=final_pwm, on_tail=on_tail,
+        )
+        ds_m = (((final_counts[0] - prev_counts[0]) + (final_counts[1] - prev_counts[1])) / 2) / self.counts_per_m
+        yaw_mid = math.radians((prev_yaw + self.yaw.angle) / 2)
+        self.x_m += ds_m * math.cos(yaw_mid)
+        self.y_m += ds_m * math.sin(yaw_mid)
+        with self.view.ready:
+            self.view.pose = (self.x_m, self.y_m, math.radians(self.yaw.angle))
+
+        if abs(need_stop_turn_deg) >= 1.5:
+            turn_heading = self.turn_by(need_stop_turn_deg, self.vision_guard)
+            self.stage("Final_approach", f"Slow blind gyro advance {final_s:.1f} s at PWM {final_pwm}")
+            self.drive_cm(remaining_after_turn_cm, turn_heading, self.guard,
+                          check_pose=check_pose, brake_s=0.05,
+                          tail_s=final_s, tail_pwm=final_pwm)
+        elif not tail_started:
+            self.stage("Final_approach", f"Slow blind gyro advance {final_s:.1f} s at PWM {final_pwm}")
+        return self.yaw.angle
+
+    def run(self):
+        cfg = self.config
+        open_us = cfg["gripper_open_us"]
+        open_adc = cfg["gripper_open_adc"]
+        close_limit = cfg.get("gripper_close_limit_us") or 1008
+
+        initial = pose_sample(self.guard)
+        pitch_reset = False
+        lift_reset = False
+        if not 405 <= initial[0] <= 460:
+            self.robot.axis("pitch", cfg["pitch_pickup_us"], self.guard)
+            pitch_reset = True
+        if not 400 <= initial[1] <= 455:
+            self.robot.axis("lift", cfg["lift_down_us"], self.guard)
+            lift_reset = True
+        if pitch_reset or lift_reset:
+            pose_sample(self.guard, 0.45)
+            settled = pose_sample(self.guard, 0.25)
+            self.stage("Startup_reset", f"Arm homed {initial} to {settled} ADC")
+            initial = settled
+        if initial[2] < open_adc - 8:
+            self.stage("Startup_open", f"Jaw already open at {initial[2]} ADC")
+        else:
+            self.robot.axis("gripper", open_us, self.guard)
+            opened = self.nano.jaw_sample(0.25, self.guard)
+            if abs(opened - open_adc) > 15:
+                raise DemoError(f"Could not verify calibrated open jaw: {opened} ADC")
+            initial = initial[:2] + (opened,)
+        self.stage("Initial", f"pitch/lift/jaw ADC = {initial}")
+
+        def preserve_start(sample):
+            if any(abs(before - after) > 25 for before, after in zip(initial, sample)):
+                raise DemoError(f"Starting pose drifted before pickup: {initial} to {sample}")
+
+        found = self.search_360(preserve_start)
+        self.continuous_approach(found, preserve_start)
+
+        pulse, contact = close_gently(
+            self.robot, self.nano, open_us, open_adc, close_limit,
+            self.guard()[2], self.guard, cfg.get("contact_gap_adc") or 35
+        )
+        self.stage("Contact", f"Jaw plateau at {pulse} us and {contact} ADC")
+        relaxed_jaw = ease_grip(
+            self.robot, self.nano, open_us, open_adc, pulse, contact, contact,
+            self.guard, lambda _k, msg: self.stage("Hold_eased", msg)
+        )
+
+        self.robot.axis("pitch", cfg["pitch_up_us"], self.guard)
+        pose_sample(self.guard, 0.16)
+        wrist, _, tilted_jaw = pose_sample(self.guard, 0.14)
+        if wrist < initial[0] + 12 or abs(tilted_jaw - relaxed_jaw) > 20:
+            raise DemoError(f"Wrist or jaw did not settle after tilt: {wrist}, {tilted_jaw}")
+        self.stage("Wrist_up", f"{cfg['pitch_up_us']} us, pitch ADC {wrist}")
+
+        self.hold_range = (
+            max(open_adc + 30, min(contact, tilted_jaw, relaxed_jaw) - 15),
+            max(contact, tilted_jaw, relaxed_jaw) + 15,
+        )
+        self.robot.axis("lift", cfg["lift_up_us"], self.hold_guard)
+        lift_deadline = time.monotonic() + 1.4
+        while True:
+            carried = pose_sample(self.hold_guard, 0.10)
+            if carried[1] >= initial[1] + 15:
+                break
+            if time.monotonic() >= lift_deadline:
+                raise DemoError(f"Lift did not rise to carry position: {carried}")
+        self.stage("Lift_up", f"{cfg['lift_up_us']} us, ADC {carried}")
+
+        if self.robot.signature == RELEASE_SIGNATURE:
+            self.robot.axis("gripper", 0, self.guard)
+            passive_jaw = round(self.nano.jaw_sample(0.15, self.guard))
+            if passive_jaw < open_adc + 30 or abs(passive_jaw - carried[2]) > 35:
+                raise DemoError(f"Jaw slipped after PWM release: {carried[2]} to {passive_jaw} ADC")
+            self.hold_range = (max(open_adc + 30, passive_jaw - 25), passive_jaw + 25)
+            pose_sample(self.hold_guard, 0.08)
+            self.stage("Hold_released", f"Gripper PWM disabled, jaw ADC {passive_jaw}")
+
+        dist_m = math.hypot(self.x_m, self.y_m)
+        if dist_m * 100.0 > self.vp["return_tolerance_cm"]:
+            desired_return = math.degrees(math.atan2(-self.y_m, -self.x_m))
+            return_heading = nearest_heading(self.yaw.angle, desired_return)
+            self.stage("U_turn", f"Turning to {return_heading:.1f} deg for {dist_m*100:.1f} cm return")
+            turn_to(self.robot, self.yaw, return_heading,
+                    encoder_counts(44, self.diameter), self.hold_guard)
+            self.stage("Returning", f"Returning {dist_m*100:.1f} cm to origin")
+            return_fast = self.vp["fast_pwm"] if dist_m * 100.0 > self.vp["fast_threshold_cm"] else None
+            self.drive_cm(dist_m * 100.0, return_heading, self.hold_guard,
+                          fast_pwm=return_fast, brake_s=0.10)
+        else:
+            return_heading = self.yaw.angle
+
+        start_lift = cfg["lift_down_us"]
+        lift_guess = start_lift if lift_reset else start_lift + 3 * (initial[1] - 423)
+        pulse, actual = restore_axis_adc(
+            self.robot, "lift", 1, initial[1], lift_guess,
+            start_lift - 90, start_lift + 110, self.hold_guard
+        )
+        self.stage("Lift_restored", f"{pulse} us, lift ADC {actual}")
+        self.robot.axis("gripper", open_us, self.guard)
+        opened = self.nano.jaw_sample(0.30, self.guard)
+        if abs(opened - open_adc) > 15:
+            raise DemoError(f"Jaw did not reach calibrated open position: {opened}")
+        self.stage("Jaw_open", f"{open_us} us, jaw ADC {opened}")
+        start_pitch = cfg["pitch_pickup_us"]
+        pitch_guess = start_pitch if pitch_reset else start_pitch + 3 * (initial[0] - 427)
+        pulse, actual = restore_axis_adc(
+            self.robot, "pitch", 0, initial[0], pitch_guess,
+            start_pitch - 90, start_pitch + 110, self.guard
+        )
+        self.stage("Wrist_restored", f"{pulse} us, pitch ADC {actual}")
+        reverse_limit = encoder_counts(30, self.diameter)
+        timed_drive(self.robot, self.yaw, return_heading, 1, -reverse_limit,
+                    int(self.vp["pwm"]), self.guard)
+        self.stage("Complete", "Returned to origin, released target, and stopped")
+
+
+def run_vision_cycle(args, raw_config, vp_cfg, view, *, wait_enter=False):
+    from serial import Serial
+    from smbus2 import SMBus, i2c_msg
+
+    wait_fresh_camera(view)
+    check_start_power()
+    alarm = pi_voltage_alarm()
+    with SMBus(1) as bus, Serial(args.nano, 115200, timeout=0, exclusive=True) as stream:
+        robot = Robot(bus, i2c_msg, require_auto=True)
+        if robot.signature not in STEERING_SIGNATURES:
+            raise DemoError("Visual pickup requires Romi firmware D6 or later")
+        nano = Nano(stream)
+
+        def feedback_guard():
+            check_voltage(alarm)
+            sample = nano.latest(timeout=0.12)
+            check_feedback(sample)
+            return sample
+
+        check_voltage(alarm)
+        check_feedback(nano.refresh(5))
+        if wait_enter:
+            view.report("Ready", "Clear path around robot; press Enter to start 360 scan")
+            input("Press Enter to start 360-degree visual pickup, Ctrl+C to abort: ")
+            wait_fresh_camera(view)
+            check_feedback(nano.refresh(5))
+        else:
+            time.sleep(0.30)
+            check_feedback(nano.refresh(5))
+        with calibrated_yaw(bus, feedback_guard) as yaw:
+            try:
+                VisionPickup(robot, nano, raw_config, vp_cfg, view, yaw, feedback_guard).run()
+            except (Exception, KeyboardInterrupt):
+                with contextlib.suppress(DemoError, OSError):
+                    robot.stop()
+                raise
+
+
+def execute_vision_pickup(args, raw_config):
+    import fcntl
+
+    vision = vision_settings({"single_target": True, **(raw_config.get("vision") or {})})
+    vp_cfg = vision_pickup_settings(raw_config)
+    if args.pwm is not None:
+        vp_cfg["pwm"] = args.pwm
+    view = View()
+    host = getattr(args, "host", "0.0.0.0")
+    lock_path = Path(__file__).resolve().with_name(".timed_pickup.lock")
+    with preview(view, vision, host=host), lock_path.open("a") as lock:
+        wait_fresh_camera(view)
+        if getattr(args, "wait_button", False):
+            def on_state(stage, detail):
+                if stage == "Start":
+                    with view.ready:
+                        view.pose = None
+                        view.grip = None
+                view.report(stage, detail)
+
+            def idle_poll():
+                with view.ready:
+                    if view.error:
+                        raise DemoError(view.error)
+
+            wait_for_button(
+                args, raw_config, lock,
+                run_once=lambda: run_vision_cycle(args, raw_config, vp_cfg, view, wait_enter=False),
+                on_state=on_state, label="vision pickup", idle_poll=idle_poll,
+            )
+            return
+        deadline = time.monotonic() + 0.25
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise DemoError("A pickup run is already active") from None
+                time.sleep(0.02)
+        try:
+            run_vision_cycle(args, raw_config, vp_cfg, view, wait_enter=not args.no_prompt)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=Path("calibration.json"))
+    parser.add_argument("--nano", default="/dev/ttyUSB0")
+    parser.add_argument("--pwm", type=int, default=None, help="Override cruise PWM (80-180)")
+    parser.add_argument("--host", default="0.0.0.0",
+                        help="Bind address for live preview server (default: 0.0.0.0)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--no-prompt", action="store_true",
+                      help="Start immediately without waiting for Enter")
+    mode.add_argument("--wait-button", action="store_true",
+                      help="Wait for Romi Button A and run once per press while serving live preview")
+    args = parser.parse_args()
+    if args.pwm is not None and not 80 <= args.pwm <= 180:
+        parser.error("PWM must be 80–180")
+
+    def interrupt(signum, _frame):
+        raise KeyboardInterrupt(f"Received signal {signum}")
+
+    signal.signal(signal.SIGHUP, interrupt)
+    signal.signal(signal.SIGTERM, interrupt)
+    raw_config = json.loads(args.config.read_text(encoding="utf-8-sig"))
+    try:
+        execute_vision_pickup(args, raw_config)
+    except KeyboardInterrupt:
+        return 130
+    except (DemoError, OSError, ValueError, ImportError) as error:
+        parser.exit(1, f"STOP: {error}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

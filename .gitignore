@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Local handoff notes, runtime logs, locks, and machine-local calibration
+CODEX_HANDOFF.md
+.timed_pickup.lock
+button_attempts.log
+*.last.log
+calibration.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
