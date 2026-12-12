@@ -180,33 +180,40 @@ def restore_axis_adc(robot, axis, index, target, pulse, minimum, maximum, watch)
 
 
 def close_gently(robot, nano, open_us, open_adc, close_limit, initial_adc, guard,
-                 minimum_gap_adc=35):
+                 minimum_gap_adc=35, require_plateau=True):
     minimum_contact_adc = max(initial_adc, open_adc) + minimum_gap_adc
     previous = initial_adc
-    for pulse in range(584, close_limit + 34, 34):
-        pulse = min(pulse, close_limit)
+    pulse = open_us
+    while pulse < close_limit:
+        step = 68 if previous < minimum_contact_adc - 20 else 42
+        pulse = min(pulse + step, close_limit)
         robot.axis("gripper", pulse, guard)
         if previous < minimum_contact_adc - 15:
-            time.sleep(0.045)
+            time.sleep(0.025)
             actual = guard()[2]
         else:
-            actual = nano.jaw_sample(0.035, guard)
+            actual = nano.jaw_sample(0.022, guard)
         print(f"JAW {pulse} us: {previous} -> {actual} ADC", flush=True)
         if actual >= minimum_contact_adc and abs(actual - previous) <= 3:
-            confirmed = nano.jaw_sample(0.04, guard)
+            confirmed = nano.jaw_sample(0.030, guard)
             if abs(confirmed - previous) <= 3 and confirmed >= previous - 2:
                 return pulse, confirmed
             actual = confirmed
         previous = actual
+    if not require_plateau and close_limit > open_us:
+        settled = round(nano.jaw_sample(0.030, guard))
+        print(f"JAW closure limit {close_limit} us reached at {settled} ADC; continuing", flush=True)
+        return close_limit, settled
     robot.axis("gripper", open_us, guard)
     raise DemoError("No repeatable contact plateau within the previously tested closure range")
 
 
-def ease_grip(robot, nano, open_us, open_adc, pulse, contact, observed, guard, notify=print):
+def ease_grip(robot, nano, open_us, open_adc, pulse, contact, observed, guard, notify=print,
+              backoff=(38, 50, 62)):
     lower = max(open_adc + 30, min(contact, observed) - 35)
-    upper = max(contact, observed) + 18
-    for backoff in (38, 50, 62):
-        hold_us = max(open_us, pulse - backoff)
+    upper = max(contact, observed) + 40
+    for step in backoff:
+        hold_us = max(open_us, pulse - step)
         robot.axis("gripper", hold_us, guard)
         relaxed = nano.jaw_sample(0.10, guard)
         if not lower <= relaxed <= upper:
@@ -467,6 +474,8 @@ def pickup_with_heading(robot, nano, config, pwm, yaw, guard, initial_pose, resu
     opened = nano.jaw_sample(0.30, guard)
     if abs(opened - config["gripper_open_adc"]) > 15:
         raise DemoError(f"Jaw did not reach the calibrated fully open position: {opened}")
+    if robot.signature == RELEASE_SIGNATURE:
+        robot.axis("gripper", 0, guard)
     stage("jaw open", f"{open_us} us, jaw ADC {opened}")
     start_pitch = config["pitch_pickup_us"]
     pitch_guess = start_pitch if pitch_reset else start_pitch + 3 * (initial[0] - 427)
@@ -505,6 +514,8 @@ def execute_pickup(args, config, initial_pose=None, resume_lift=None):
         except (Exception, KeyboardInterrupt):
             with contextlib.suppress(DemoError, OSError):
                 robot.stop()
+                if robot.signature == RELEASE_SIGNATURE:
+                    robot.axis("gripper", 0)
             raise
 
 
@@ -572,8 +583,8 @@ def wait_for_button(args, config, lock, *, run_once=None, on_state=None,
                     previous = 0
                 else:
                     presses = (current - previous) % 256
-                    previous = current
-                    if current != 0 and 0 < presses < 128:
+                    if current != 0 and 1 <= presses <= 4:
+                        previous = current
                         detail = f"Romi Button A (counter {current})"
                         record_button("START", detail, boot_id)
                         if on_state is not None:
@@ -590,6 +601,7 @@ def wait_for_button(args, config, lock, *, run_once=None, on_state=None,
                             if on_state is not None:
                                 on_state("Complete", done_detail)
                         previous = None
+                        time.sleep(0.35)
         finally:
             fcntl.flock(lock, fcntl.LOCK_UN)
         time.sleep(0.1)

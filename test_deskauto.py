@@ -39,7 +39,8 @@ AUTO = {
 
 
 class VisionPickupTest(unittest.TestCase):
-    def _make_harness(self, target_world_xy, *, ambiguous_when_centered=False, no_target=False):
+    def _make_harness(self, target_world_xy, *, ambiguous_when_centered=False, no_target=False,
+                      vp_overrides=None):
         config = {
             "wheel_diameter_mm": 70,
             "lift_down_us": 1680,
@@ -50,7 +51,9 @@ class VisionPickupTest(unittest.TestCase):
             "gripper_open_adc": 102,
             "gripper_close_limit_us": 1300,
         }
-        vp_cfg = vision_pickup.vision_pickup_settings({})
+        vp_cfg = vision_pickup.vision_pickup_settings(
+            {"vision_pickup": vp_overrides} if vp_overrides else {}
+        )
         view = View()
 
         class SimState:
@@ -143,17 +146,18 @@ class VisionPickupTest(unittest.TestCase):
                     guard()
                 return self.latest()[2]
 
-        def observe():
-            if no_target:
-                return Observation("target_absent")
-            tx, ty = target_world_xy
-            dx, dy = tx - sim.x, ty - sim.y
+        def _project_point(wx, wy):
+            dx, dy = wx - sim.x, wy - sim.y
             th = math.radians(sim.yaw_deg)
             fwd = dx * math.cos(th) + dy * math.sin(th)
             left = -dx * math.sin(th) + dy * math.cos(th)
             # Camera sits ~3.6 cm left of gripper; object right is -left.
-            cam_x = -left + 0.036
-            cam_z = fwd
+            return -left + 0.036, fwd
+
+        def observe():
+            if no_target:
+                return Observation("target_absent")
+            cam_x, cam_z = _project_point(*target_world_xy)
             if cam_z <= 0.10 or abs(math.atan2(cam_x, cam_z)) > math.radians(30):
                 return Observation("target_absent")
             if ambiguous_when_centered and abs(cam_x - 0.036) < 0.08:
@@ -247,7 +251,8 @@ class VisionPickupTest(unittest.TestCase):
             self.assertIn(expected, stages)
         self.assertLess(math.hypot(runner.x_m, runner.y_m), 0.02)
         self.assertIn(("gripper", 0), sim.events)
-        self.assertEqual(("gripper", 550), [e for e in sim.events if e[0] == "gripper"][-1])
+        self.assertEqual(("gripper", 550), [e for e in sim.events if e[0] == "gripper"][-2])
+        self.assertEqual(("gripper", 0), [e for e in sim.events if e[0] == "gripper"][-1])
         drives = [e for e in sim.events if e[0] == "drive_counts"]
         self.assertEqual(2, len(drives))  # Single seamless outbound drive + return (no stop-and-go)
         self.assertEqual(140, drives[0][2])  # Far approach accelerates to fast_pwm and rolls through
@@ -312,6 +317,27 @@ class VisionPickupTest(unittest.TestCase):
         )
         self.assertEqual(228, relaxed)
         self.assertEqual([("gripper", 1124)], events)
+
+    def test_ease_grip_allows_post_contact_tightening_settle(self):
+        events = []
+
+        class FakeGripRobot:
+            def axis(self, name, pulse, _guard):
+                events.append((name, pulse))
+
+        class FakeGripNano:
+            def __init__(self):
+                self.readings = iter([317, 315, 294])
+
+            def jaw_sample(self, _seconds, _guard):
+                return next(self.readings)
+
+        relaxed = timed_pickup.ease_grip(
+            FakeGripRobot(), FakeGripNano(), 550, 114, 1520, 296, 296, lambda: None,
+            backoff=(28, 40, 52),
+        )
+        self.assertEqual(294, relaxed)
+        self.assertEqual([("gripper", 1492), ("gripper", 1480), ("gripper", 1468)], events)
 
     def test_count_drive_accel_and_decel_profile(self):
         outputs = []
@@ -413,6 +439,42 @@ class VisionPickupTest(unittest.TestCase):
         self.assertEqual(["run"], calls)
         self.assertEqual(["Ready", "Start", "Complete"], [s[0] for s in states])
 
+    def test_wait_for_button_runs_once_per_press_until_next_press(self):
+        calls = []
+        # Anomalous I2C jump (255) must not poison previous or ghost-start on counter 1;
+        # only a real increment (1 -> 2) triggers the second run.
+        counters = iter([0, 1, 1, 255, 1, 2])
+        args = type("Args", (), {"nano": __file__})()
+
+        class FakeLock:
+            pass
+
+        class StopLoop(BaseException):
+            pass
+
+        def run_once():
+            calls.append(len(calls) + 1)
+            if len(calls) == 2:
+                raise StopLoop()
+
+        fake_smbus = type("SmbusMod", (), {
+            "SMBus": staticmethod(lambda _bus: contextlib.nullcontext()),
+            "i2c_msg": object(),
+        })
+        fake_fcntl = type("FcntlMod", (), {
+            "LOCK_EX": 2, "LOCK_NB": 4, "LOCK_UN": 8,
+            "flock": staticmethod(lambda *_a: None),
+        })
+        import sys
+        with patch.dict(sys.modules, {"fcntl": fake_fcntl, "smbus2": fake_smbus}), \
+             patch("timed_pickup.Path.read_text", return_value="boot-test\n"), \
+             patch("timed_pickup.button_presses", side_effect=lambda *_a: next(counters)), \
+             patch("timed_pickup.record_button"), \
+             patch("timed_pickup.time.sleep"):
+            with self.assertRaises(StopLoop):
+                timed_pickup.wait_for_button(args, {}, FakeLock(), run_once=run_once, label="vision pickup")
+        self.assertEqual([1, 2], calls)
+
     def test_aborts_when_360_scan_finds_no_target(self):
         _runner, sim, _view, run = self._make_harness((0.5, 0.0), no_target=True)
         with self.assertRaisesRegex(DemoError, "360-degree scan"):
@@ -428,6 +490,105 @@ class VisionPickupTest(unittest.TestCase):
         turns = [e[1] for e in sim.events if e[0] == "turn"]
         self.assertLess(turns[0], 0.0)  # First turn goes right (negative yaw) immediately
         self.assertTrue(any("RIGHT" in e["detail"] for e in view.events))
+
+    def test_smooth_scan_resumes_scanning_if_initial_glimpse_vanishes(self):
+        view = View()
+        vp_cfg = vision_pickup.vision_pickup_settings({})
+        config = {"wheel_diameter_mm": 70}
+
+        class FakeYaw:
+            angle = 0.0
+            velocity = 0.0
+            def check_update_timing(self): pass
+            def reset_update_timing(self): pass
+            def update(self): pass
+
+        yaw = FakeYaw()
+        calls = {"n": 0}
+
+        class FakeRobot:
+            def steer(self, control, _guard):
+                # Step 1: yaw=0 sees a brief disappearing glimpse (+1 deg);
+                # Step 2..6: target vanishes for >0.75 s -> must resume scanning;
+                # Step 7..9: real target appears at yaw=-90 deg and stays visible.
+                seq = (
+                    (0.0, (0, 0), 0.0, True),
+                    (0.2, (0, 0), 0.0, False),
+                    (0.5, (0, 0), 0.0, False),
+                    (0.8, (0, 0), 0.0, False),
+                    (1.0, (0, 0), 0.0, False),
+                    (1.2, (100, -100), -90.0, True),
+                    (1.4, (100, -100), -90.0, True),
+                    (1.6, (100, -100), -90.0, True),
+                )
+                for elapsed, counts, angle, seen in seq:
+                    yaw.angle = angle
+                    now = time.monotonic()
+                    obs = (Observation("target", (vp_cfg["handoff_cam_x_m"], 0.05, 0.45), (0, 0, 10, 15), (5, 7), 50)
+                           if seen else Observation("target_absent"))
+                    with view.ready:
+                        view.frames.append((now + 0.01, obs))
+                    calls["n"] += 1
+                    out = control(elapsed, counts)
+                    if out is None:
+                        return counts
+                return (100, -100)
+
+        runner = vision_pickup.VisionPickup(FakeRobot(), None, config, vp_cfg, view, yaw, lambda: (440, 415, 110))
+        self.assertTrue(runner.smooth_scan(lambda _s: None))
+        self.assertEqual(-90.0, yaw.angle)
+        self.assertGreaterEqual(calls["n"], 7)
+
+    def test_non_strict_grasp_continues_without_plateau_or_slip_abort(self):
+        runner, sim, view, run = self._make_harness(
+            (0.55, 0.0),
+            vp_overrides={"strict_grasp_check": False},
+        )
+        orig_latest = runner.nano.latest
+        cnt = {"n": 0}
+
+        def noisy_latest(timeout=0):
+            pitch, lift, jaw = orig_latest(timeout)
+            if sim.jaw_pwm >= 1100:
+                cnt["n"] += 1
+                jaw = 230 + (12 if cnt["n"] % 2 else 0)
+            elif sim.jaw_pwm == 0:
+                jaw = 80
+            return (pitch, lift, jaw)
+
+        def noisy_sample(_seconds, guard=None):
+            if guard:
+                guard()
+            return noisy_latest()[2]
+
+        runner.nano.latest = noisy_latest
+        runner.nano.jaw_sample = noisy_sample
+        runner.read_pot = noisy_latest
+        run()
+        stages = [e["stage"] for e in view.events]
+        self.assertIn("Contact", stages)
+        self.assertIn("Hold_released", stages)
+        self.assertIn("Complete", stages)
+        self.assertGreater(cnt["n"], 0)
+
+    def test_wrist_restore_mismatch_in_non_strict_still_retreats(self):
+        runner, sim, view, run = self._make_harness(
+            (0.55, 0.0),
+            vp_overrides={"strict_grasp_check": False},
+        )
+        orig_restore = vision_pickup.restore_axis_adc
+
+        def fail_pitch(robot, axis, index, target, pulse, minimum, maximum, watch):
+            if axis == "pitch":
+                raise DemoError("Could not restore original pitch: target 464, measured 457 ADC")
+            return orig_restore(robot, axis, index, target, pulse, minimum, maximum, watch)
+
+        with patch("vision_pickup.restore_axis_adc", side_effect=fail_pitch):
+            run()
+        stages = [e["stage"] for e in view.events]
+        self.assertIn("Wrist_restored", stages)
+        self.assertIn("Complete", stages)
+        self.assertTrue(any(e[0] == "timed_drive" and e[2] < 0 for e in sim.events))
 
 
 class VisionTest(unittest.TestCase):
@@ -531,6 +692,7 @@ class VisionTest(unittest.TestCase):
         soft_res = detect(color, depth, 0.001, deproject, soft_cfg)
         self.assertEqual("target", soft_res.code)
         self.assertAlmostEqual(0.38, soft_res.xyz[2])
+
 
     def test_calibration_fit(self):
         camera = np.array([[0.1, 0, 0.4], [-0.1, 0, 0.3], [0.1, 0.06, 0.3],
@@ -769,10 +931,12 @@ class TimedPickupReleaseTest(unittest.TestCase):
     def test_releases_gripper_pwm_after_lift_and_reopens_on_unload(self):
         events = self._run_timed(passive_jaw_after_release=182)
         lift_idx = events.index(("lift", 1850))
-        release_idx = events.index(("gripper", 0))
         open_idx = len(events) - 1 - events[::-1].index(("gripper", 550))
-        self.assertGreater(release_idx, lift_idx)
-        self.assertGreater(open_idx, release_idx)
+        carry_release_idx = events.index(("gripper", 0), lift_idx)
+        self.assertGreater(carry_release_idx, lift_idx)
+        self.assertGreater(open_idx, carry_release_idx)
+        jaw_events = [e for e in events if e[0] == "gripper"]
+        self.assertEqual([("gripper", 550), ("gripper", 0)], jaw_events[-2:])
 
     def test_stops_if_jaw_slips_open_on_pwm_release(self):
         with self.assertRaisesRegex(DemoError, "slipped"):

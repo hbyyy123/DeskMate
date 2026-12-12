@@ -32,7 +32,7 @@ DEFAULT_VISION_PICKUP = {
     "final_pwm": 80,
     "approach_step_cm": 10.0,
     "fast_step_cm": 20.0,
-    "search_pwm": 62,
+    "search_pwm": 50,
     "search_direction": -1,
     "max_outbound_cm": 120.0,
     "return_tolerance_cm": 3.0,
@@ -41,6 +41,7 @@ DEFAULT_VISION_PICKUP = {
     "fast_threshold_cm": 25.0,
     "decel_distance_cm": 18.0,
     "check_z_m": 0.29,
+    "strict_grasp_check": True,
 }
 
 
@@ -79,6 +80,8 @@ def vision_pickup_settings(raw):
         raise DemoError("vision_pickup speed transition distances are invalid")
     if not cfg["handoff_z_m"] <= cfg["check_z_m"] <= 0.65:
         raise DemoError("vision_pickup.check_z_m must be >= handoff_z_m and <= 0.65 m")
+    if not isinstance(cfg["strict_grasp_check"], bool):
+        raise DemoError("vision_pickup.strict_grasp_check must be a boolean")
     return cfg
 
 
@@ -220,26 +223,29 @@ class VisionPickup:
             return None
         return stamp, obs
 
-    def smooth_scan(self, check_pose):
+    def smooth_scan(self, check_pose, scan_dir=None):
         """Continuously rotate up to 360 deg and settle cleanly once target is centered."""
         start_yaw = self.yaw.angle
-        scan_dir = int(self.vp["search_direction"])
+        scan_dir = int(self.vp["search_direction"] if scan_dir is None else scan_dir)
         scan_pwm = int(self.vp["search_pwm"])
         handoff_x = self.vp["handoff_cam_x_m"]
         saw_target = False
         target_yaw = start_yaw
         stable_since = None
+        last_seen_at = -1.0
 
         def steer(elapsed, counts):
-            nonlocal saw_target, target_yaw, stable_since
+            nonlocal saw_target, target_yaw, stable_since, last_seen_at
             self.yaw.check_update_timing()
             check_pose(self.feedback_guard())
             if not saw_target and abs(self.yaw.angle - start_yaw) >= 365.0:
                 return None
             if elapsed >= 22.0 or max(map(abs, counts)) > encoder_counts(100, self.diameter):
                 raise DemoError("360-degree scan exceeded travel or time limit")
-            latest = self._latest_target_obs(0.30)
+            latest = self._latest_target_obs(0.18)
             obs = latest[1] if latest is not None else None
+            if obs is not None:
+                last_seen_at = elapsed
             if not saw_target:
                 if obs is not None:
                     err_deg = -math.degrees(math.atan2(obs.xyz[0] - handoff_x, max(obs.xyz[2], 0.05)))
@@ -247,13 +253,17 @@ class VisionPickup:
                     saw_target = True
                 else:
                     return -scan_pwm * scan_dir, scan_pwm * scan_dir
+            elif elapsed - last_seen_at > 0.75:
+                saw_target = False
+                stable_since = None
+                return -scan_pwm * scan_dir, scan_pwm * scan_dir
             if obs is not None and abs(self.yaw.velocity) < 55:
                 err_deg = -math.degrees(math.atan2(obs.xyz[0] - handoff_x, max(obs.xyz[2], 0.05)))
                 target_yaw = self.yaw.angle + err_deg
             else:
                 err_deg = target_yaw - self.yaw.angle
             if abs(err_deg) <= 3.0:
-                if abs(self.yaw.velocity) > 8:
+                if abs(self.yaw.velocity) > 8 or obs is None:
                     stable_since = None
                 elif stable_since is None:
                     stable_since = elapsed
@@ -269,10 +279,10 @@ class VisionPickup:
         self.robot.steer(steer, self.vision_guard)
         return saw_target
 
-    def search_360(self, check_pose):
+    def search_360(self, check_pose, scan_dir=None):
         self.stage("Searching", "Smoothly scanning up to 360 degrees for unique target")
         check_pose(self.vision_guard())
-        xyz = self.acquire_target(time.monotonic(), count=3, timeout=0.45, allow_absent=True)
+        xyz = self.acquire_target(time.monotonic(), count=2, timeout=0.55, allow_absent=True)
         if xyz is not None:
             cam_x, _, cam_z = xyz
             center_delta = -math.degrees(
@@ -283,7 +293,7 @@ class VisionPickup:
                 self.stage("Centering", f"Turning {side} {abs(center_delta):.1f} deg to center target")
                 self.turn_by(center_delta, self.vision_guard)
         else:
-            if not self.smooth_scan(check_pose):
+            if not self.smooth_scan(check_pose, scan_dir=scan_dir):
                 raise DemoError("No target found during 360-degree scan")
         confirmed = self.acquire_target(time.monotonic(), count=3, timeout=0.9)
         if abs(confirmed[0] - self.vp["handoff_cam_x_m"]) > self.vp["center_tolerance_m"]:
@@ -442,7 +452,7 @@ class VisionPickup:
             settled = pose_sample(self.guard, 0.25)
             self.stage("Startup_reset", f"Arm homed {initial} to {settled} ADC")
             initial = settled
-        if initial[2] < open_adc - 8:
+        if initial[2] <= open_adc + 12:
             self.stage("Startup_open", f"Jaw already open at {initial[2]} ADC")
         else:
             self.robot.axis("gripper", open_us, self.guard)
@@ -450,6 +460,8 @@ class VisionPickup:
             if abs(opened - open_adc) > 15:
                 raise DemoError(f"Could not verify calibrated open jaw: {opened} ADC")
             initial = initial[:2] + (opened,)
+        if self.robot.signature == RELEASE_SIGNATURE:
+            self.robot.axis("gripper", 0, self.guard)
         self.stage("Initial", f"pitch/lift/jaw ADC = {initial}")
 
         def preserve_start(sample):
@@ -459,31 +471,38 @@ class VisionPickup:
         found = self.search_360(preserve_start)
         self.continuous_approach(found, preserve_start)
 
+        strict_grasp = bool(self.vp["strict_grasp_check"])
         pulse, contact = close_gently(
             self.robot, self.nano, open_us, open_adc, close_limit,
-            self.guard()[2], self.guard, cfg.get("contact_gap_adc") or 35
+            self.guard()[2], self.guard, cfg.get("contact_gap_adc") or 35,
+            require_plateau=strict_grasp,
         )
         self.stage("Contact", f"Jaw plateau at {pulse} us and {contact} ADC")
+        backoff_us = cfg.get("hold_backoff_us")
+        backoff = (backoff_us, backoff_us + 12, backoff_us + 24) if backoff_us is not None else (38, 50, 62)
         relaxed_jaw = ease_grip(
             self.robot, self.nano, open_us, open_adc, pulse, contact, contact,
-            self.guard, lambda _k, msg: self.stage("Hold_eased", msg)
+            self.guard, lambda _k, msg: self.stage("Hold_eased", msg), backoff=backoff
         )
 
         self.robot.axis("pitch", cfg["pitch_up_us"], self.guard)
         pose_sample(self.guard, 0.16)
         wrist, _, tilted_jaw = pose_sample(self.guard, 0.14)
-        if wrist < initial[0] + 12 or abs(tilted_jaw - relaxed_jaw) > 20:
+        jaw_low = max(open_adc + 30, min(contact, relaxed_jaw) - 35)
+        jaw_high = max(contact, relaxed_jaw) + 30
+        if wrist < initial[0] + 12 or (strict_grasp and not jaw_low <= tilted_jaw <= jaw_high):
             raise DemoError(f"Wrist or jaw did not settle after tilt: {wrist}, {tilted_jaw}")
         self.stage("Wrist_up", f"{cfg['pitch_up_us']} us, pitch ADC {wrist}")
 
+        active_hold_guard = self.hold_guard if strict_grasp else self.guard
         self.hold_range = (
             max(open_adc + 30, min(contact, tilted_jaw, relaxed_jaw) - 15),
             max(contact, tilted_jaw, relaxed_jaw) + 15,
         )
-        self.robot.axis("lift", cfg["lift_up_us"], self.hold_guard)
+        self.robot.axis("lift", cfg["lift_up_us"], active_hold_guard)
         lift_deadline = time.monotonic() + 1.4
         while True:
-            carried = pose_sample(self.hold_guard, 0.10)
+            carried = pose_sample(active_hold_guard, 0.10)
             if carried[1] >= initial[1] + 15:
                 break
             if time.monotonic() >= lift_deadline:
@@ -493,10 +512,10 @@ class VisionPickup:
         if self.robot.signature == RELEASE_SIGNATURE:
             self.robot.axis("gripper", 0, self.guard)
             passive_jaw = round(self.nano.jaw_sample(0.15, self.guard))
-            if passive_jaw < open_adc + 30 or abs(passive_jaw - carried[2]) > 35:
+            if strict_grasp and (passive_jaw < open_adc + 30 or abs(passive_jaw - carried[2]) > 35):
                 raise DemoError(f"Jaw slipped after PWM release: {carried[2]} to {passive_jaw} ADC")
             self.hold_range = (max(open_adc + 30, passive_jaw - 25), passive_jaw + 25)
-            pose_sample(self.hold_guard, 0.08)
+            pose_sample(active_hold_guard, 0.08)
             self.stage("Hold_released", f"Gripper PWM disabled, jaw ADC {passive_jaw}")
 
         dist_m = math.hypot(self.x_m, self.y_m)
@@ -505,10 +524,10 @@ class VisionPickup:
             return_heading = nearest_heading(self.yaw.angle, desired_return)
             self.stage("U_turn", f"Turning to {return_heading:.1f} deg for {dist_m*100:.1f} cm return")
             turn_to(self.robot, self.yaw, return_heading,
-                    encoder_counts(44, self.diameter), self.hold_guard)
+                    encoder_counts(44, self.diameter), active_hold_guard)
             self.stage("Returning", f"Returning {dist_m*100:.1f} cm to origin")
             return_fast = self.vp["fast_pwm"] if dist_m * 100.0 > self.vp["fast_threshold_cm"] else None
-            self.drive_cm(dist_m * 100.0, return_heading, self.hold_guard,
+            self.drive_cm(dist_m * 100.0, return_heading, active_hold_guard,
                           fast_pwm=return_fast, brake_s=0.10)
         else:
             return_heading = self.yaw.angle
@@ -517,21 +536,33 @@ class VisionPickup:
         lift_guess = start_lift if lift_reset else start_lift + 3 * (initial[1] - 423)
         pulse, actual = restore_axis_adc(
             self.robot, "lift", 1, initial[1], lift_guess,
-            start_lift - 90, start_lift + 110, self.hold_guard
+            start_lift - 90, start_lift + 110, active_hold_guard
         )
         self.stage("Lift_restored", f"{pulse} us, lift ADC {actual}")
         self.robot.axis("gripper", open_us, self.guard)
         opened = self.nano.jaw_sample(0.30, self.guard)
         if abs(opened - open_adc) > 15:
             raise DemoError(f"Jaw did not reach calibrated open position: {opened}")
+        if self.robot.signature == RELEASE_SIGNATURE:
+            self.robot.axis("gripper", 0, self.guard)
         self.stage("Jaw_open", f"{open_us} us, jaw ADC {opened}")
         start_pitch = cfg["pitch_pickup_us"]
-        pitch_guess = start_pitch if pitch_reset else start_pitch + 3 * (initial[0] - 427)
-        pulse, actual = restore_axis_adc(
-            self.robot, "pitch", 0, initial[0], pitch_guess,
-            start_pitch - 90, start_pitch + 110, self.guard
-        )
-        self.stage("Wrist_restored", f"{pulse} us, pitch ADC {actual}")
+        pitch_max = max(start_pitch + 110, min(cfg["pitch_up_us"], start_pitch + 200))
+        pitch_guess = int(clamp(
+            start_pitch if pitch_reset else start_pitch + 3 * (initial[0] - 427),
+            start_pitch - 90, pitch_max,
+        ))
+        try:
+            pulse, actual = restore_axis_adc(
+                self.robot, "pitch", 0, initial[0], pitch_guess,
+                start_pitch - 90, pitch_max, self.guard
+            )
+            self.stage("Wrist_restored", f"{pulse} us, pitch ADC {actual}")
+        except DemoError as exc:
+            if strict_grasp:
+                raise
+            actual = self.guard()[0]
+            self.stage("Wrist_restored", f"{pitch_guess} us best-effort ({exc}; now {actual} ADC)")
         reverse_limit = encoder_counts(30, self.diameter)
         timed_drive(self.robot, self.yaw, return_heading, 1, -reverse_limit,
                     int(self.vp["pwm"]), self.guard)
@@ -573,6 +604,8 @@ def run_vision_cycle(args, raw_config, vp_cfg, view, *, wait_enter=False):
             except (Exception, KeyboardInterrupt):
                 with contextlib.suppress(DemoError, OSError):
                     robot.stop()
+                    if robot.signature == RELEASE_SIGNATURE:
+                        robot.axis("gripper", 0)
                 raise
 
 

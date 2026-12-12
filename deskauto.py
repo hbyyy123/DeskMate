@@ -37,13 +37,15 @@ const write = (id, value) => document.getElementById(id).textContent = value;
 const metric = n => (n * 100).toFixed(1) + ' cm';
 let live = false;
 let busy = false;
+let misses = 0;
 async function refresh() {
   if (busy) return;
   busy = true;
   try {
-    const response = await fetch('/status.json', {cache: 'no-store', signal: AbortSignal.timeout(2000)});
+    const response = await fetch('/status.json', {cache: 'no-store', signal: AbortSignal.timeout(6000)});
     if (!response.ok) throw Error();
     const s = await response.json();
+    misses = 0;
     write('stage', s.stage.replaceAll('_', ' '));
     write('detail', s.detail);
     const t = s.target;
@@ -66,14 +68,17 @@ async function refresh() {
     if (!live && s.camera === 'live') document.getElementById('camera').src = '/color.mjpg?' + Date.now();
     live = s.camera === 'live';
   } catch {
-    write('detail', 'Connection to DeskMate lost');
-    live = false;
+    misses += 1;
+    if (misses >= 3) {
+      write('detail', 'Connection to DeskMate lost');
+      live = false;
+    }
   } finally {
     busy = false;
   }
 }
 refresh();
-setInterval(refresh, 300);
+setInterval(refresh, 500);
 </script>"""
 
 
