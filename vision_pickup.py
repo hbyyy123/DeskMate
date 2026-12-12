@@ -41,6 +41,14 @@ DEFAULT_VISION_PICKUP = {
     "fast_threshold_cm": 25.0,
     "decel_distance_cm": 18.0,
     "check_z_m": 0.29,
+    "obstacle_center_x_m": None,
+    "obstacle_lateral_margin_m": 0.15,
+    "obstacle_min_z_m": 0.22,
+    "obstacle_trigger_z_m": 0.34,
+    "obstacle_max_z_m": 0.75,
+    "obstacle_detour_deg": 45.0,
+    "obstacle_detour_trim_cm": 0.0,
+    "obstacle_max_leg_cm": 85.0,
     "strict_grasp_check": True,
 }
 
@@ -80,6 +88,16 @@ def vision_pickup_settings(raw):
         raise DemoError("vision_pickup speed transition distances are invalid")
     if not cfg["handoff_z_m"] <= cfg["check_z_m"] <= 0.65:
         raise DemoError("vision_pickup.check_z_m must be >= handoff_z_m and <= 0.65 m")
+    if not 0.0 <= cfg["obstacle_lateral_margin_m"] <= 0.50:
+        raise DemoError("vision_pickup.obstacle_lateral_margin_m must be in 0–0.50 m")
+    if cfg["obstacle_center_x_m"] is not None and not -0.30 <= cfg["obstacle_center_x_m"] <= 0.30:
+        raise DemoError("vision_pickup.obstacle_center_x_m must be in -0.30–0.30 m")
+    if not 0.12 <= cfg["obstacle_min_z_m"] <= cfg["obstacle_trigger_z_m"] <= cfg["obstacle_max_z_m"] <= 1.50:
+        raise DemoError("vision_pickup obstacle Z range is invalid")
+    if not 15.0 <= cfg["obstacle_detour_deg"] <= 75.0 or not 15.0 <= cfg["obstacle_max_leg_cm"] <= 120.0:
+        raise DemoError("vision_pickup obstacle detour geometry is invalid")
+    if not 0.0 <= cfg["obstacle_detour_trim_cm"] <= 40.0:
+        raise DemoError("vision_pickup.obstacle_detour_trim_cm must be in 0–40 cm")
     if not isinstance(cfg["strict_grasp_check"], bool):
         raise DemoError("vision_pickup.strict_grasp_check must be a boolean")
     return cfg
@@ -112,6 +130,7 @@ class VisionPickup:
         self.counts_per_m = (12 * 3952 / 33) * 1000 / (math.pi * self.diameter)
         self.x_m = 0.0
         self.y_m = 0.0
+        self.detour_waypoint = None
         self.hold_range = None
         self.drift_started = None
 
@@ -223,6 +242,76 @@ class VisionPickup:
             return None
         return stamp, obs
 
+    def _sample_obstacle(self, max_age=0.45, recent_n=3):
+        cutoff = time.monotonic() - max_age
+        with self.view.ready:
+            pts = [obs.xyz for stamp, obs in self.view.obstacles
+                   if stamp >= cutoff and obs.code == "target" and obs.xyz is not None]
+        if not pts:
+            return None
+        recent = np.asarray(pts[-recent_n:], dtype=float)
+        return tuple(float(v) for v in np.median(recent, axis=0))
+
+    def _blocking_obstacle(self, cup_z, recent_n=3):
+        margin = float(self.vp["obstacle_lateral_margin_m"])
+        if margin <= 0.0:
+            return None
+        obs_xyz = self._sample_obstacle(0.45, recent_n=recent_n)
+        if obs_xyz is None:
+            return None
+        obs_x, _, obs_z = obs_xyz
+        center_x = (float(self.vp["handoff_cam_x_m"]) if self.vp["obstacle_center_x_m"] is None
+                    else float(self.vp["obstacle_center_x_m"]))
+        obs_grip_x = obs_x - center_x
+        z_limit = min(cup_z - 0.04, float(self.vp["obstacle_trigger_z_m"]), float(self.vp["obstacle_max_z_m"]))
+        if not (0.08 < obs_z <= z_limit and abs(obs_grip_x) <= margin):
+            return None
+        if obs_z < float(self.vp["obstacle_min_z_m"]):
+            raise DemoError(f"Obstacle too close to detour: Z={obs_z*100:.1f} cm")
+        return obs_xyz, obs_grip_x
+
+    def _execute_detour(self, blocked, check_pose):
+        obs_xyz, obs_grip_x = blocked
+        obs_z = obs_xyz[2]
+        detour_deg = float(self.vp["obstacle_detour_deg"])
+        turn_deg = detour_deg if obs_grip_x > 0 else -detour_deg
+        line_m = math.hypot(obs_grip_x, obs_z)
+        raw_leg_cm = math.sqrt(2.0) * line_m * 100.0
+        trim_cm = float(self.vp["obstacle_detour_trim_cm"])
+        if trim_cm > 0.0:
+            raw_leg_cm = max(min(raw_leg_cm, 32.0), raw_leg_cm - trim_cm)
+        leg_cm = min(float(self.vp["obstacle_max_leg_cm"]), raw_leg_cm)
+        if math.hypot(self.x_m, self.y_m) + leg_cm / 100.0 > self.vp["max_outbound_cm"] / 100.0:
+            raise DemoError("Detour leg would exceed outbound travel limit")
+        side = "LEFT" if turn_deg > 0 else "RIGHT"
+        self.stage("Detour_turn",
+                   f"Obstacle at X={obs_grip_x*100:+.1f} cm, Z={obs_z*100:.1f} cm; turning {side} {abs(turn_deg):.0f} deg")
+        detour_heading = self.turn_by(turn_deg, self.vision_guard)
+        self.stage("Detour_drive", f"Driving {leg_cm:.1f} cm past obstacle")
+        self.drive_cm(leg_cm, detour_heading, self.guard, check_pose=check_pose, brake_s=0.10)
+        self.detour_waypoint = (self.x_m, self.y_m)
+        opposite_dir = 1 if turn_deg < 0 else -1
+        self.stage("Reacquiring", "Scanning opposite direction to re-lock target")
+        return self.search_360(check_pose, scan_dir=opposite_dir)
+
+    def _drive_to_point(self, target_x_m, target_y_m, label):
+        dx = target_x_m - self.x_m
+        dy = target_y_m - self.y_m
+        dist_m = math.hypot(dx, dy)
+        if dist_m * 100.0 <= self.vp["return_tolerance_cm"]:
+            return self.yaw.angle
+        desired_return = math.degrees(math.atan2(dy, dx))
+        return_heading = nearest_heading(self.yaw.angle, desired_return)
+        active_hold_guard = self.hold_guard if self.vp["strict_grasp_check"] else self.guard
+        self.stage("U_turn", f"Turning to {return_heading:.1f} deg for {dist_m*100:.1f} cm {label}")
+        turn_to(self.robot, self.yaw, return_heading,
+                encoder_counts(44, self.diameter), active_hold_guard)
+        self.stage("Returning", f"Returning {dist_m*100:.1f} cm to {label}")
+        return_fast = self.vp["fast_pwm"] if dist_m * 100.0 > self.vp["fast_threshold_cm"] else None
+        self.drive_cm(dist_m * 100.0, return_heading, active_hold_guard,
+                      fast_pwm=return_fast, brake_s=0.10)
+        return return_heading
+
     def smooth_scan(self, check_pose, scan_dir=None):
         """Continuously rotate up to 360 deg and settle cleanly once target is centered."""
         start_yaw = self.yaw.angle
@@ -309,7 +398,7 @@ class VisionPickup:
                    f"offset={confirmed[0]*100:+.1f} cm")
         return confirmed
 
-    def continuous_approach(self, xyz, check_pose):
+    def continuous_approach(self, xyz, check_pose, check_obstacle=False):
         """Drive at 50 Hz with gyro hold, check below check_z_m, then blind slow grasp finish."""
         handoff_z = self.vp["handoff_z_m"]
         check_z = self.vp["check_z_m"]
@@ -346,6 +435,8 @@ class VisionPickup:
         need_stop_turn_deg = 0.0
         remaining_after_turn_cm = 0.0
         tail_started = False
+        detour_blocked = None
+        last_cup_z = cam_z
 
         def drive_guard():
             sample = self.feedback_guard()
@@ -356,6 +447,7 @@ class VisionPickup:
         def on_tick(elapsed, counts, cur_goal, cur_heading):
             nonlocal prev_counts, prev_yaw, last_stamp, last_trim_at
             nonlocal handoff_done, need_stop_turn_deg, remaining_after_turn_cm
+            nonlocal detour_blocked, last_cup_z
             ds_m = (((counts[0] - prev_counts[0]) + (counts[1] - prev_counts[1])) / 2) / self.counts_per_m
             yaw_mid = math.radians((prev_yaw + self.yaw.angle) / 2)
             self.x_m += ds_m * math.cos(yaw_mid)
@@ -372,9 +464,16 @@ class VisionPickup:
             if latest is not None and latest[0] > last_stamp:
                 last_stamp, obs = latest
                 obs_x, _, obs_z = obs.xyz
+                last_cup_z = obs_z
                 obs_rem_cm = max(0.0, (obs_z - handoff_z) * 100.0)
                 obs_err = obs_x - handoff_x
                 turn_deg = -math.degrees(math.atan2(obs_err, max(obs_z, 0.12)))
+
+                if check_obstacle:
+                    blocked = self._blocking_obstacle(obs_z, recent_n=1)
+                    if blocked is not None:
+                        detour_blocked = blocked
+                        return round(progress), self.yaw.angle
 
                 if obs_z <= check_z:
                     handoff_done = True
@@ -396,11 +495,17 @@ class VisionPickup:
                 if abs(obs_err) > lat_tol and elapsed - last_trim_at >= 0.22:
                     new_heading = self.yaw.angle + clamp(turn_deg * 0.65, -5.0, 5.0)
                     last_trim_at = elapsed
+            elif check_obstacle:
+                est_cup_z = max(handoff_z, handoff_z + max(0.0, cur_goal - progress) / self.counts_per_m)
+                blocked = self._blocking_obstacle(max(est_cup_z, last_cup_z - progress / self.counts_per_m), recent_n=1)
+                if blocked is not None:
+                    detour_blocked = blocked
+                    return round(progress), self.yaw.angle
             return new_goal, new_heading
 
         def on_tail():
             nonlocal tail_started, handoff_done
-            if abs(need_stop_turn_deg) >= 1.5:
+            if detour_blocked is not None or abs(need_stop_turn_deg) >= 1.5:
                 return False
             if not handoff_done:
                 handoff_done = True
@@ -422,6 +527,9 @@ class VisionPickup:
         with self.view.ready:
             self.view.pose = (self.x_m, self.y_m, math.radians(self.yaw.angle))
 
+        if detour_blocked is not None:
+            return self.yaw.angle, detour_blocked
+
         if abs(need_stop_turn_deg) >= 1.5:
             turn_heading = self.turn_by(need_stop_turn_deg, self.vision_guard)
             self.stage("Final_approach", f"Slow blind gyro advance {final_s:.1f} s at PWM {final_pwm}")
@@ -430,7 +538,7 @@ class VisionPickup:
                           tail_s=final_s, tail_pwm=final_pwm)
         elif not tail_started:
             self.stage("Final_approach", f"Slow blind gyro advance {final_s:.1f} s at PWM {final_pwm}")
-        return self.yaw.angle
+        return self.yaw.angle, None
 
     def run(self):
         cfg = self.config
@@ -469,7 +577,15 @@ class VisionPickup:
                 raise DemoError(f"Starting pose drifted before pickup: {initial} to {sample}")
 
         found = self.search_360(preserve_start)
-        self.continuous_approach(found, preserve_start)
+        blocked = self._blocking_obstacle(found[2])
+        if blocked is not None:
+            found = self._execute_detour(blocked, preserve_start)
+        _, interrupted = self.continuous_approach(
+            found, preserve_start, check_obstacle=(self.detour_waypoint is None)
+        )
+        if interrupted is not None:
+            found = self._execute_detour(interrupted, preserve_start)
+            self.continuous_approach(found, preserve_start, check_obstacle=False)
 
         strict_grasp = bool(self.vp["strict_grasp_check"])
         pulse, contact = close_gently(
@@ -518,19 +634,9 @@ class VisionPickup:
             pose_sample(active_hold_guard, 0.08)
             self.stage("Hold_released", f"Gripper PWM disabled, jaw ADC {passive_jaw}")
 
-        dist_m = math.hypot(self.x_m, self.y_m)
-        if dist_m * 100.0 > self.vp["return_tolerance_cm"]:
-            desired_return = math.degrees(math.atan2(-self.y_m, -self.x_m))
-            return_heading = nearest_heading(self.yaw.angle, desired_return)
-            self.stage("U_turn", f"Turning to {return_heading:.1f} deg for {dist_m*100:.1f} cm return")
-            turn_to(self.robot, self.yaw, return_heading,
-                    encoder_counts(44, self.diameter), active_hold_guard)
-            self.stage("Returning", f"Returning {dist_m*100:.1f} cm to origin")
-            return_fast = self.vp["fast_pwm"] if dist_m * 100.0 > self.vp["fast_threshold_cm"] else None
-            self.drive_cm(dist_m * 100.0, return_heading, active_hold_guard,
-                          fast_pwm=return_fast, brake_s=0.10)
-        else:
-            return_heading = self.yaw.angle
+        if self.detour_waypoint is not None:
+            self._drive_to_point(*self.detour_waypoint, "detour waypoint")
+        return_heading = self._drive_to_point(0.0, 0.0, "origin")
 
         start_lift = cfg["lift_down_us"]
         lift_guess = start_lift if lift_reset else start_lift + 3 * (initial[1] - 423)
@@ -613,13 +719,16 @@ def execute_vision_pickup(args, raw_config):
     import fcntl
 
     vision = vision_settings({"single_target": True, **(raw_config.get("vision") or {})})
+    obstacle_raw = raw_config.get("obstacle")
+    obstacle_vision = (vision_settings({"single_target": True, **obstacle_raw})
+                       if obstacle_raw else None)
     vp_cfg = vision_pickup_settings(raw_config)
     if args.pwm is not None:
         vp_cfg["pwm"] = args.pwm
     view = View()
     host = getattr(args, "host", "0.0.0.0")
     lock_path = Path(__file__).resolve().with_name(".timed_pickup.lock")
-    with preview(view, vision, host=host), lock_path.open("a") as lock:
+    with preview(view, vision, host=host, obstacle_vision=obstacle_vision), lock_path.open("a") as lock:
         wait_fresh_camera(view)
         if getattr(args, "wait_button", False):
             def on_state(stage, detail):

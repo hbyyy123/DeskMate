@@ -11,7 +11,7 @@ from unittest.mock import patch
 import numpy as np
 
 from deskauto import Geometry, Pickup, Pose, View, check_feedback, check_voltage
-from deskvision import Observation, detect, fit_camera_to_body, vision_settings
+from deskvision import Observation, detect, encode, fit_camera_to_body, vision_settings
 import timed_pickup
 import vision_pickup
 from robot import (
@@ -40,7 +40,7 @@ AUTO = {
 
 class VisionPickupTest(unittest.TestCase):
     def _make_harness(self, target_world_xy, *, ambiguous_when_centered=False, no_target=False,
-                      vp_overrides=None):
+                      obstacle_world_xy=None, vp_overrides=None):
         config = {
             "wheel_diameter_mm": 70,
             "lift_down_us": 1680,
@@ -164,10 +164,21 @@ class VisionPickupTest(unittest.TestCase):
                 return Observation("ambiguous_target")
             return Observation("target", (cam_x, 0.05, cam_z), (100, 100, 20, 30), (110, 115), 200)
 
+        def observe_obstacle():
+            if obstacle_world_xy is None:
+                return None
+            ox, oz = _project_point(*obstacle_world_xy)
+            if oz <= 0.08 or abs(math.atan2(ox, oz)) > math.radians(30):
+                return Observation("target_absent")
+            return Observation("target", (ox, 0.05, oz), (90, 90, 15, 15), (97, 97), 120)
+
         def push_frames(_t=None):
             now = time.monotonic()
             with view.ready:
                 view.frames.append((now + 0.001, observe()))
+                obs_item = observe_obstacle()
+                if obs_item is not None:
+                    view.obstacles.append((now + 0.001, obs_item))
                 view.ready.notify_all()
 
         orig_wait = view.ready.wait
@@ -539,6 +550,62 @@ class VisionPickupTest(unittest.TestCase):
         self.assertEqual(-90.0, yaw.angle)
         self.assertGreaterEqual(calls["n"], 7)
 
+    def test_blocking_obstacle_triggers_45deg_sqrt2_detour_and_two_segment_return(self):
+        # Cup straight ahead at (0.75, 0.0), obstacle blocking slightly right at trigger zone (0.33, -0.02).
+        runner, sim, view, run = self._make_harness(
+            (0.75, 0.0),
+            obstacle_world_xy=(0.33, -0.02),
+            vp_overrides={"obstacle_lateral_margin_m": 0.15, "obstacle_detour_deg": 45.0},
+        )
+        run()
+        stages = [e["stage"] for e in view.events]
+        self.assertIn("Detour_turn", stages)
+        self.assertIn("Detour_drive", stages)
+        self.assertIn("Reacquiring", stages)
+        self.assertIn("Complete", stages)
+        # Obstacle was slightly right (+x_grip), so detour turns LEFT (+45 deg).
+        self.assertIsNotNone(runner.detour_waypoint)
+        wx, wy = runner.detour_waypoint
+        self.assertAlmostEqual(0.33, wx, delta=0.05)
+        self.assertGreater(wy, 0.30)
+        # Return trip visits detour waypoint then returns to (0, 0).
+        returns = [e["detail"] for e in view.events if e["stage"] == "Returning"]
+        self.assertEqual(2, len(returns))
+        self.assertIn("detour waypoint", returns[0])
+        self.assertIn("origin", returns[1])
+        self.assertLess(math.hypot(runner.x_m, runner.y_m), 0.02)
+
+    def test_side_obstacle_outside_lateral_margin_takes_direct_path(self):
+        runner, _sim, view, run = self._make_harness(
+            (0.65, 0.0),
+            obstacle_world_xy=(0.35, 0.25),
+            vp_overrides={"obstacle_center_x_m": 0.025, "obstacle_lateral_margin_m": 0.145},
+        )
+        run()
+        stages = [e["stage"] for e in view.events]
+        self.assertNotIn("Detour_turn", stages)
+        self.assertIsNone(runner.detour_waypoint)
+        self.assertIn("Complete", stages)
+
+        # Left boundary (-11 cm with 1 cm margin -> -12 cm) triggers detour, while -14 cm is clear.
+        _r2, _s2, view_left, run_left = self._make_harness(
+            (0.70, 0.0),
+            obstacle_world_xy=(0.33, 0.146),  # cam_x = -0.146 + 0.036 = -0.110 m (-11.0 cm)
+            vp_overrides={"obstacle_center_x_m": 0.025, "obstacle_lateral_margin_m": 0.145},
+        )
+        run_left()
+        self.assertIn("Detour_turn", [e["stage"] for e in view_left.events])
+
+    def test_too_close_obstacle_aborts_before_detour_turn(self):
+        _runner, sim, _view, run = self._make_harness(
+            (0.60, 0.0),
+            obstacle_world_xy=(0.18, 0.0),
+            vp_overrides={"obstacle_lateral_margin_m": 0.15, "obstacle_min_z_m": 0.22},
+        )
+        with self.assertRaisesRegex(DemoError, "too close to detour"):
+            run()
+        self.assertFalse(any(e[0] == "drive_counts" for e in sim.events))
+
     def test_non_strict_grasp_continues_without_plateau_or_slip_abort(self):
         runner, sim, view, run = self._make_harness(
             (0.55, 0.0),
@@ -570,6 +637,48 @@ class VisionPickupTest(unittest.TestCase):
         self.assertIn("Hold_released", stages)
         self.assertIn("Complete", stages)
         self.assertGreater(cnt["n"], 0)
+
+    def test_detour_trim_shortens_first_leg(self):
+        runner, _sim, view, run = self._make_harness(
+            (0.80, 0.0),
+            obstacle_world_xy=(0.34, 0.0),
+            vp_overrides={
+                "obstacle_center_x_m": 0.025,
+                "obstacle_lateral_margin_m": 0.145,
+                "obstacle_trigger_z_m": 0.34,
+                "obstacle_detour_trim_cm": 22.0,
+            },
+        )
+        run()
+        stages = [e["stage"] for e in view.events]
+        self.assertIn("Detour_drive", stages)
+        self.assertIn("Complete", stages)
+        self.assertIsNotNone(runner.detour_waypoint)
+        # Un-trimmed ~48.1 cm minus 22 cm trim hits 32.0 cm floor.
+        self.assertLess(math.hypot(*runner.detour_waypoint), 0.36)
+        self.assertGreater(math.hypot(*runner.detour_waypoint), 0.28)
+
+    def test_direct_approach_runs_until_obstacle_reaches_trigger_zone(self):
+        runner, _sim, view, run = self._make_harness(
+            (0.95, 0.0),
+            obstacle_world_xy=(0.48, 0.0),
+            vp_overrides={
+                "obstacle_center_x_m": 0.025,
+                "obstacle_lateral_margin_m": 0.145,
+                "obstacle_trigger_z_m": 0.34,
+                "obstacle_detour_trim_cm": 0.0,
+            },
+        )
+        run()
+        stages = [e["stage"] for e in view.events]
+        self.assertIn("Aligning", stages)
+        self.assertIn("Detour_turn", stages)
+        self.assertLess(stages.index("Aligning"), stages.index("Detour_turn"))
+        self.assertIn("Complete", stages)
+        self.assertIsNotNone(runner.detour_waypoint)
+        self.assertAlmostEqual(0.48, runner.detour_waypoint[0], delta=0.06)
+        self.assertGreater(runner.detour_waypoint[1], 0.24)
+        self.assertLess(math.hypot(runner.x_m, runner.y_m), 0.02)
 
     def test_wrist_restore_mismatch_in_non_strict_still_retreats(self):
         runner, sim, view, run = self._make_harness(
@@ -693,6 +802,8 @@ class VisionTest(unittest.TestCase):
         self.assertEqual("target", soft_res.code)
         self.assertAlmostEqual(0.38, soft_res.xyz[2])
 
+        jpg = encode(color, soft_res, obstacle=Observation("target", (0.02, 0.04, 0.32), (20, 60, 20, 20), (30, 70), 80))
+        self.assertTrue(jpg.startswith(b"\xff\xd8"))
 
     def test_calibration_fit(self):
         camera = np.array([[0.1, 0, 0.4], [-0.1, 0, 0.3], [0.1, 0.06, 0.3],

@@ -31,7 +31,7 @@ p{margin:.65rem 0}ol{padding-left:1.5em;overflow-wrap:anywhere}li{padding:.25em}
 <h1>DeskMate</h1>
 <main><div><img id="camera" alt="Live D435 color preview"></div>
 <aside><h2 id="stage">Waiting for DeskMate</h2><p id="detail"></p><p id="target"></p>
-<p id="pose"></p><p id="grip"></p><ol id="events" reversed></ol></aside></main>
+<p id="obstacle"></p><p id="pose"></p><p id="grip"></p><ol id="events" reversed></ol></aside></main>
 <script>
 const write = (id, value) => document.getElementById(id).textContent = value;
 const metric = n => (n * 100).toFixed(1) + ' cm';
@@ -55,6 +55,10 @@ async function refresh() {
         (t.lateral_m >= 0 ? ' left' : ' right') + ' | To grip ' + metric(t.to_grip_m) :
         ' | Camera offset ' + metric(Math.abs(t.xyz[0])) + (t.xyz[0] >= 0 ? ' right' : ' left')) :
       'Target: ' + (t ? t.code.replaceAll('_', ' ') : 'waiting'));
+    const o = s.obstacle;
+    write('obstacle', s.camera === 'live' && o ?
+      (o.xyz ? 'Obstacle: Z ' + metric(o.xyz[2]) + ' | X ' + (o.xyz[0] * 100 >= 0 ? '+' : '') + (o.xyz[0] * 100).toFixed(1) + ' cm' :
+       'Obstacle: ' + o.code.replaceAll('_', ' ')) : '');
     write('pose', s.pose ? 'From start: ' + metric(Math.hypot(s.pose[0], s.pose[1])) +
       ' | Heading: ' + (s.pose[2] * 180 / Math.PI).toFixed(1) + '\\u00b0' : '');
     write('grip', s.grip ? 'Gripper: ' + s.grip.event.replaceAll('_', ' ') +
@@ -198,6 +202,7 @@ class View:
         self.geometry = geometry
         self.ready = threading.Condition()
         self.frames = deque(maxlen=24)
+        self.obstacles = deque(maxlen=24)
         self.events = deque(maxlen=60)
         self.stage = "Starting"
         self.detail = "Waiting for a synchronized RGB-D frame"
@@ -240,9 +245,15 @@ class View:
                         target["to_grip_m"] = float(body[0] - self.geometry.grip_center[0])
                 else:
                     camera = "stale frames"
+            obstacle = None
+            if camera == "live" and self.obstacles:
+                obs_stamp, obs_item = self.obstacles[-1]
+                if time.monotonic() - obs_stamp < 0.45:
+                    obstacle = {"code": obs_item.code, "xyz": obs_item.xyz,
+                                "depth_samples": obs_item.samples}
             return {"stage": self.stage, "detail": self.detail, "camera": camera,
                     "pose": self.pose, "grip": self.grip, "target": target,
-                    "events": list(self.events)}
+                    "obstacle": obstacle, "events": list(self.events)}
 
     def current(self):
         with self.ready:
@@ -253,14 +264,18 @@ class View:
             return self.frames[-1]
 
 
-def camera_worker(server, view, vision, stop):
+def camera_worker(server, view, vision, stop, obstacle_vision=None):
     try:
         with contextlib.closing(rgbd_frames(vision, stop)) as frames:
             for stamp, color, depth, scale, project in frames:
                 observation = detect(color, depth, scale, project, vision)
-                jpeg = encode(color, observation)
+                obstacle = (detect(color, depth, scale, project, obstacle_vision)
+                            if obstacle_vision is not None else None)
+                jpeg = encode(color, observation, obstacle=obstacle)
                 with view.ready:
                     view.frames.append((stamp, observation))
+                    if obstacle is not None:
+                        view.obstacles.append((stamp, obstacle))
                     view.ready.notify_all()
                 with server.ready:
                     server.jpeg = jpeg
@@ -278,7 +293,7 @@ class _PreviewServer(ThreadingHTTPServer):
 
 
 @contextlib.contextmanager
-def preview(view, vision, host="127.0.0.1", port=8080):
+def preview(view, vision, host="127.0.0.1", port=8080, obstacle_vision=None):
     stop = threading.Event()
     with _PreviewServer((host, port), AutoPreview) as server:
         server.view = view
@@ -286,7 +301,7 @@ def preview(view, vision, host="127.0.0.1", port=8080):
         server.sequence = 0
         server.jpeg = b""
         web = threading.Thread(target=server.serve_forever, daemon=True)
-        camera = threading.Thread(target=camera_worker, args=(server, view, vision, stop), daemon=True)
+        camera = threading.Thread(target=camera_worker, args=(server, view, vision, stop, obstacle_vision), daemon=True)
         web.start()
         camera.start()
         shown_host = "127.0.0.1" if host == "127.0.0.1" else "<pi-ip>"

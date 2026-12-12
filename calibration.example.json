@@ -49,6 +49,39 @@
     "max_depth_spread_m": 0.085,
     "single_target": true
   },
+  "obstacle": {
+    "hsv_lower": [
+      4,
+      185,
+      125
+    ],
+    "hsv_upper": [
+      20,
+      255,
+      255
+    ],
+    "roi": [
+      0,
+      0.25,
+      1,
+      1
+    ],
+    "min_area_px": 50,
+    "min_fill": 0.4,
+    "max_aspect": 2.5,
+    "single_target": true
+  },
+  "vision_pickup": {
+    "search_pwm": 50,
+    "final_approach_s": 0.5,
+    "obstacle_center_x_m": 0.025,
+    "obstacle_lateral_margin_m": 0.145,
+    "obstacle_min_z_m": 0.22,
+    "obstacle_trigger_z_m": 0.34,
+    "obstacle_detour_deg": 45.0,
+    "obstacle_detour_trim_cm": 22.0,
+    "strict_grasp_check": false
+  },
   "auto": {
     "arm_direction_verified": false,
     "camera_rotation": null,
@@ -66,10 +99,5 @@
     "search_step_deg": null,
     "max_outbound_m": null,
     "return_tolerance_m": null
-  },
-  "vision_pickup": {
-    "search_pwm": 50,
-    "final_approach_s": 0.5,
-    "strict_grasp_check": false
   }
 }

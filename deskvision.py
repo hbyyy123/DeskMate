@@ -221,8 +221,15 @@ def rgbd_frames(cfg, stop):
         pipe.stop()
 
 
-def encode(color, observation):
+def encode(color, observation, obstacle=None):
     image = color.copy()
+    if obstacle is not None and obstacle.box:
+        ox, oy, ow, oh = obstacle.box
+        cv2.rectangle(image, (ox, oy), (ox + ow - 1, oy + oh - 1), (0, 60, 255), 2)
+        if obstacle.xyz is not None:
+            label = f"OBS {obstacle.xyz[0]*100:+.0f},{obstacle.xyz[2]*100:.0f}cm"
+            cv2.putText(image, label, (ox, max(12, oy - 4)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 60, 255), 1, cv2.LINE_AA)
     if observation.box:
         x, y, w, h = observation.box
         cv2.rectangle(image, (x, y), (x + w - 1, y + h - 1), (0, 170, 255), 2)
