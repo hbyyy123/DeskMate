@@ -28,7 +28,7 @@ DEFAULT_VISION_PICKUP = {
     "lateral_tolerance_m": 0.015,
     "center_tolerance_m": 0.055,
     "final_approach_cm": 10.0,
-    "final_approach_s": 0.7,
+    "final_approach_s": 0.5,
     "final_pwm": 80,
     "approach_step_cm": 10.0,
     "fast_step_cm": 20.0,
@@ -300,7 +300,7 @@ class VisionPickup:
         return confirmed
 
     def continuous_approach(self, xyz, check_pose):
-        """Drive at 50 Hz with gyro hold, check below check_z_m, then blind slow 0.7 s grasp finish."""
+        """Drive at 50 Hz with gyro hold, check below check_z_m, then blind slow grasp finish."""
         handoff_z = self.vp["handoff_z_m"]
         check_z = self.vp["check_z_m"]
         handoff_x = self.vp["handoff_cam_x_m"]

@@ -13,6 +13,8 @@ DEFAULT_VISION = {
     "hsv_lower": [4, 185, 125], "hsv_upper": [20, 255, 255],
     "roi": [0.0, 0.15, 1.0, 1.0],
     "min_area_px": 65, "min_fill": 0.55, "max_aspect": 2.4,
+    "min_aspect_hw": 0.0, "min_solidity": 0.0,
+    "min_top_fraction": 0.0, "min_top_to_bottom_width": 0.0,
     "min_depth_samples": 18, "min_depth_fraction": 0.35,
     "min_z_m": 0.08, "max_z_m": 1.5, "max_depth_spread_m": 0.055,
     "single_target": False,
@@ -49,7 +51,9 @@ def vision_settings(overrides):
         raise ValueError("vision.roi must be [left, top, right, bottom] in fractions")
     for key, low, high in (
         ("min_fill", 0.01, 1), ("min_depth_fraction", 0.01, 1),
-        ("max_aspect", 1, 10), ("min_z_m", 0.01, 3), ("max_z_m", 0.02, 10),
+        ("max_aspect", 1, 10), ("min_aspect_hw", 0, 5),
+        ("min_solidity", 0, 1), ("min_top_fraction", 0, 0.9),
+        ("min_top_to_bottom_width", 0, 5), ("min_z_m", 0.01, 3), ("max_z_m", 0.02, 10),
         ("max_depth_spread_m", 0.001, 1),
     ):
         if type(settings[key]) not in (int, float) or not low <= settings[key] <= high:
@@ -59,6 +63,55 @@ def vision_settings(overrides):
     if not isinstance(settings["single_target"], bool):
         raise ValueError("vision.single_target must be a boolean")
     return settings
+
+
+def _matches_shape(contour, x, y, w, h, area, mask_shape, cfg):
+    """Filter candidate contours by fill, upright aspect, solidity, and T-flange profile."""
+    if not (area >= cfg["min_area_px"] and area / (w * h) >= cfg["min_fill"]
+            and max(w / h, h / w) <= cfg["max_aspect"]):
+        return False
+    if cfg["min_aspect_hw"] > 0 and h / w < cfg["min_aspect_hw"]:
+        return False
+    if cfg["min_solidity"] > 0:
+        hull_area = cv2.contourArea(cv2.convexHull(contour))
+        if hull_area <= 0 or area / hull_area < cfg["min_solidity"]:
+            return False
+    if cfg["min_top_fraction"] > 0 or cfg["min_top_to_bottom_width"] > 0:
+        roi_mask = np.zeros((h, w), np.uint8)
+        local_contour = contour - np.array([[[x, y]]], dtype=contour.dtype)
+        cv2.drawContours(roi_mask, [local_contour], -1, 255, cv2.FILLED)
+        if cfg["min_top_fraction"] > 0 and h >= 4:
+            half = h // 2
+            top_px = np.count_nonzero(roi_mask[:half, :])
+            bot_px = np.count_nonzero(roi_mask[h - half:, :])
+            if top_px + bot_px == 0 or top_px / (top_px + bot_px) < cfg["min_top_fraction"]:
+                return False
+        bottom_clipped = (y + h == mask_shape[0])
+        if cfg["min_top_to_bottom_width"] > 0 and h >= 12 and not bottom_clipped:
+            row_widths = np.count_nonzero(roi_mask, axis=1)
+            top_w = int(np.max(row_widths[:max(1, h // 3)]))
+            bot_w = float(np.median(row_widths[max(0, 2 * h // 3):]))
+            if bot_w <= 0 or top_w / bot_w < cfg["min_top_to_bottom_width"]:
+                return False
+    return True
+
+
+def _t_shape_bonus(contour, x, y, w, h):
+    """Return True when the unclipped contour shows a wider top flange over a narrower stem."""
+    if h < 12 or w < 4:
+        return False
+    roi_mask = np.zeros((h, w), np.uint8)
+    local_contour = contour - np.array([[[x, y]]], dtype=contour.dtype)
+    cv2.drawContours(roi_mask, [local_contour], -1, 255, cv2.FILLED)
+    half = h // 2
+    top_px = np.count_nonzero(roi_mask[:half, :])
+    bot_px = np.count_nonzero(roi_mask[h - half:, :])
+    if top_px + bot_px == 0 or top_px / (top_px + bot_px) < 0.49:
+        return False
+    row_widths = np.count_nonzero(roi_mask, axis=1)
+    top_w = int(np.max(row_widths[:max(1, h // 3)]))
+    bot_w = float(np.median(row_widths[max(0, 2 * h // 3):]))
+    return bot_w > 0 and top_w / bot_w >= 1.10
 
 
 def detect(color, aligned_depth, scale, deproject, cfg):
@@ -78,8 +131,7 @@ def detect(color, aligned_depth, scale, deproject, cfg):
     for contour in contours:
         x, y, w, h = cv2.boundingRect(contour)
         area = cv2.contourArea(contour)
-        if not (area >= cfg["min_area_px"] and area / (w * h) >= cfg["min_fill"]
-                and max(w / h, h / w) <= cfg["max_aspect"]):
+        if not _matches_shape(contour, x, y, w, h, area, mask.shape, cfg):
             continue
         roi_d = aligned_depth[top + y:top + y + h, left + x:left + x + w] * scale
         valid_d = roi_d[np.isfinite(roi_d) & (roi_d > 0)]
@@ -94,7 +146,10 @@ def detect(color, aligned_depth, scale, deproject, cfg):
     if len(candidates) != 1:
         if not cfg.get("single_target"):
             return Observation("ambiguous_target")
-        candidates = [max(candidates, key=lambda item: (item[5], item[6]))]
+        candidates = [max(
+            candidates,
+            key=lambda item: (item[5], _t_shape_bonus(item[0], item[1], item[2], item[3], item[4]), item[6]),
+        )]
 
     contour, x, y, w, h, _, _ = candidates[0]
     box = (left + x, top + y, w, h)

@@ -25,21 +25,29 @@
     "color_height": 240,
     "fps": 15,
     "hsv_lower": [
-      4,
-      185,
-      125
+      40,
+      55,
+      16
     ],
     "hsv_upper": [
-      20,
+      84,
       255,
       255
     ],
     "roi": [
       0,
-      0.15,
+      0.25,
       1,
       1
-    ]
+    ],
+    "min_fill": 0.35,
+    "max_aspect": 2.5,
+    "min_aspect_hw": 0.55,
+    "min_solidity": 0.62,
+    "min_top_fraction": 0.45,
+    "min_top_to_bottom_width": 0.0,
+    "max_depth_spread_m": 0.085,
+    "single_target": true
   },
   "auto": {
     "arm_direction_verified": false,
@@ -58,5 +66,8 @@
     "search_step_deg": null,
     "max_outbound_m": null,
     "return_tolerance_m": null
+  },
+  "vision_pickup": {
+    "final_approach_s": 0.5
   }
 }

@@ -251,7 +251,7 @@ class VisionPickupTest(unittest.TestCase):
         drives = [e for e in sim.events if e[0] == "drive_counts"]
         self.assertEqual(2, len(drives))  # Single seamless outbound drive + return (no stop-and-go)
         self.assertEqual(140, drives[0][2])  # Far approach accelerates to fast_pwm and rolls through
-        self.assertAlmostEqual(0.7, drives[0][3])  # Slow 0.7 s blind tail finish
+        self.assertAlmostEqual(0.5, drives[0][3])  # Slow 0.5 s blind tail finish
         self.assertEqual(80, drives[0][4])
         self.assertEqual(140, drives[1][2])  # Long return uses accel/decel fast_pwm
 
@@ -470,6 +470,67 @@ class VisionTest(unittest.TestCase):
         self.assertEqual("target_clipped", self.detect().code)
         self.assertEqual("incomplete_rgbd",
                          detect(self.color, self.depth[:, :120], 0.001, None, self.cfg).code)
+
+    def test_green_t_cup_shape_filter_accepts_flanged_cup_and_rejects_distractors(self):
+        green_cfg = vision_settings({
+            "hsv_lower": [45, 95, 25], "hsv_upper": [92, 255, 255],
+            "roi": [0.0, 0.25, 1.0, 1.0],
+            "min_fill": 0.45, "max_aspect": 2.4, "min_aspect_hw": 0.75,
+            "min_solidity": 0.72, "min_top_fraction": 0.49,
+            "min_top_to_bottom_width": 1.12, "single_target": True,
+        })
+        green_bgr = (45, 145, 20)
+        deproject = lambda pixel, z: ((pixel[0] - 80) * z / 100, 0, z)
+
+        # Uniform square, horizontal strip, and upside-down T should all be rejected.
+        for draw_bad in (
+            lambda img: img.__setitem__((slice(45, 85), slice(60, 100)), green_bgr),
+            lambda img: img.__setitem__((slice(65, 85), slice(40, 110)), green_bgr),
+            lambda img: (
+                img.__setitem__((slice(45, 70), slice(72, 88)), green_bgr),
+                img.__setitem__((slice(70, 88), slice(58, 102)), green_bgr),
+            ),
+        ):
+            color = np.zeros((120, 160, 3), np.uint8)
+            depth = np.full((120, 160), 450, np.uint16)
+            draw_bad(color)
+            self.assertEqual("target_absent", detect(color, depth, 0.001, deproject, green_cfg).code)
+
+        # Upright T-cup wins over a larger plain green rectangle distractor.
+        color = np.zeros((120, 160, 3), np.uint8)
+        depth = np.full((120, 160), 900, np.uint16)
+        color[40:88, 20:68] = green_bgr  # Large plain square distractor
+        depth[40:88, 20:68] = 500
+        color[42:54, 96:130] = green_bgr  # T-cup top flange (34 px wide)
+        color[54:86, 104:122] = green_bgr  # T-cup narrower stem (18 px wide)
+        depth[42:86, 96:130] = 380
+        res = detect(color, depth, 0.001, deproject, green_cfg)
+        self.assertEqual("target", res.code)
+        self.assertAlmostEqual(0.38, res.xyz[2])
+        self.assertGreater(res.xyz[0], 0)
+
+        # Bottom-edge clipped T-cup at close range remains valid in single_target mode.
+        close_color = np.zeros((120, 160, 3), np.uint8)
+        close_depth = np.full((120, 160), 260, np.uint16)
+        close_color[78:94, 60:104] = green_bgr
+        close_color[94:120, 70:94] = green_bgr
+        close_res = detect(close_color, close_depth, 0.001, deproject, green_cfg)
+        self.assertEqual("target", close_res.code)
+        self.assertAlmostEqual(0.26, close_res.xyz[2])
+
+        # With soft T-shape ranking (min_top_to_bottom_width=0.0), a smaller T-cup still
+        # beats a larger plain green block while glare-affected frames remain detectable.
+        soft_cfg = vision_settings({
+            "hsv_lower": [40, 55, 16], "hsv_upper": [84, 255, 255],
+            "roi": [0.0, 0.25, 1.0, 1.0],
+            "min_fill": 0.35, "max_aspect": 2.5, "min_aspect_hw": 0.55,
+            "min_solidity": 0.62, "min_top_fraction": 0.45,
+            "min_top_to_bottom_width": 0.0, "max_depth_spread_m": 0.085,
+            "single_target": True,
+        })
+        soft_res = detect(color, depth, 0.001, deproject, soft_cfg)
+        self.assertEqual("target", soft_res.code)
+        self.assertAlmostEqual(0.38, soft_res.xyz[2])
 
     def test_calibration_fit(self):
         camera = np.array([[0.1, 0, 0.4], [-0.1, 0, 0.3], [0.1, 0.06, 0.3],
