@@ -734,12 +734,38 @@ class VisionTest(unittest.TestCase):
         self.depth[49:79, 85:115] = 900
         self.assertEqual("ambiguous_target", self.detect().code)
 
+    def test_single_target_rejects_clipped_dark_and_bad_depth_before_ranking(self):
+        self.cfg.update(single_target=True, min_core_chroma=16,
+                        hsv_lower=[40, 55, 16], hsv_upper=[84, 255, 255])
+        self.color[:] = 0
+        green = (45, 145, 20)
+        self.color[50:72, 67:83] = green
+        self.color[40:80, :40] = green  # touches image edge
+        self.color[40:80, 111:151] = (16, 24, 15)  # dark equipment
+        self.color[82:112, 48:98] = green
+        self.depth[82:112, 48:73] = 400  # inconsistent foreground/background
+        result = self.detect()
+        self.assertEqual("target", result.code)
+        self.assertEqual((67, 50, 16, 22), result.box)
+        self.color[:, :105] = 0
+        self.assertEqual("weak_target_color", self.detect().code)
+
     def test_clipped_and_misaligned(self):
         self.color[:] = 0
         self.color[49:79, :30] = (0, 125, 255)
         self.assertEqual("target_clipped", self.detect().code)
         self.assertEqual("incomplete_rgbd",
                          detect(self.color, self.depth[:, :120], 0.001, None, self.cfg).code)
+
+    def test_small_cup_straddling_old_roi_boundary(self):
+        cfg = vision_settings(json.loads(Path(__file__).with_name("calibration.example.json").read_text())["vision"])
+        color = np.zeros((240, 424, 3), np.uint8)
+        color[56:62, 165:179] = (45, 145, 20)
+        color[62:76, 167:177] = (45, 145, 20)
+        depth = np.full((240, 424), 720, np.uint16)
+        obs = detect(color, depth, 0.001, lambda pixel, z: (-0.094, -0.11, z), cfg)
+        self.assertEqual("target", obs.code)
+        self.assertAlmostEqual(0.72, obs.xyz[2], places=3)
 
     def test_green_t_cup_shape_filter_accepts_flanged_cup_and_rejects_distractors(self):
         green_cfg = vision_settings({

@@ -12,7 +12,7 @@ DEFAULT_VISION = {
     "color_width": 424, "color_height": 240, "fps": 15,
     "hsv_lower": [4, 185, 125], "hsv_upper": [20, 255, 255],
     "roi": [0.0, 0.15, 1.0, 1.0],
-    "min_area_px": 65, "min_fill": 0.55, "max_aspect": 2.4,
+    "min_core_chroma": 0, "min_area_px": 65, "min_fill": 0.55, "max_aspect": 2.4,
     "min_aspect_hw": 0.0, "min_solidity": 0.0,
     "min_top_fraction": 0.0, "min_top_to_bottom_width": 0.0,
     "min_depth_samples": 18, "min_depth_fraction": 0.35,
@@ -50,7 +50,7 @@ def vision_settings(overrides):
             or roi[0] >= roi[2] or roi[1] >= roi[3]):
         raise ValueError("vision.roi must be [left, top, right, bottom] in fractions")
     for key, low, high in (
-        ("min_fill", 0.01, 1), ("min_depth_fraction", 0.01, 1),
+        ("min_core_chroma", 0, 255), ("min_fill", 0.01, 1), ("min_depth_fraction", 0.01, 1),
         ("max_aspect", 1, 10), ("min_aspect_hw", 0, 5),
         ("min_solidity", 0, 1), ("min_top_fraction", 0, 0.9),
         ("min_top_to_bottom_width", 0, 5), ("min_z_m", 0.01, 3), ("max_z_m", 0.02, 10),
@@ -146,12 +146,24 @@ def detect(color, aligned_depth, scale, deproject, cfg):
     if len(candidates) != 1:
         if not cfg.get("single_target"):
             return Observation("ambiguous_target")
-        candidates = [max(
-            candidates,
-            key=lambda item: (item[5], _t_shape_bonus(item[0], item[1], item[2], item[3], item[4]), item[6]),
-        )]
+        candidates.sort(
+            key=lambda item: (item[5], _t_shape_bonus(*item[:5]), item[6]), reverse=True,
+        )
 
-    contour, x, y, w, h, _, _ = candidates[0]
+    # A green fragment on the edge of the image may outrank the actual cup.
+    # Keep the best diagnostic only if none of the candidates is measurable.
+    failure = None
+    for contour, x, y, w, h, _, _ in candidates:
+        result = _measure_candidate(contour, x, y, w, h, left, top, mask, hsv,
+                                    aligned_depth, scale, deproject, cfg)
+        if result.xyz is not None:
+            return result
+        if failure is None:
+            failure = result
+    return failure
+
+
+def _measure_candidate(contour, x, y, w, h, left, top, mask, hsv, aligned_depth, scale, deproject, cfg):
     box = (left + x, top + y, w, h)
     bottom_only = (y + h == mask.shape[0] and x > 0 and y > 0 and x + w < mask.shape[1])
     if x == 0 or y == 0 or x + w == mask.shape[1] or (y + h == mask.shape[0] and not (cfg.get("single_target") and bottom_only)):
@@ -159,8 +171,16 @@ def detect(color, aligned_depth, scale, deproject, cfg):
     local_contour = contour - np.array([[[x, y]]], dtype=contour.dtype)
     interior = np.zeros((h, w), np.uint8)
     cv2.drawContours(interior, [local_contour], -1, 255, cv2.FILLED)
-    interior = cv2.erode(interior, kernel, iterations=2, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    interior = cv2.erode(interior, None, iterations=2, borderType=cv2.BORDER_CONSTANT, borderValue=0)
     interior = (interior > 0) & (mask[y:y + h, x:x + w] > 0)
+    if cfg["min_core_chroma"] > 0:
+        # HSV hue becomes unreliable on nearly black surfaces. Require a
+        # colored core, but keep the dim outer contour for shape and depth.
+        region = hsv[y:y + h, x:x + w]
+        chroma = region[:, :, 1].astype(np.uint16) * region[:, :, 2]
+        colored = interior & (chroma >= 255 * cfg["min_core_chroma"])
+        if np.count_nonzero(colored) < max(4, 0.20 * np.count_nonzero(interior)):
+            return Observation("weak_target_color", box=box)
     depths = aligned_depth[top + y:top + y + h, left + x:left + x + w] * scale
     valid = interior & np.isfinite(depths) & (depths >= cfg["min_z_m"]) & (depths <= cfg["max_z_m"])
     rows, cols = np.nonzero(valid)
@@ -232,7 +252,10 @@ def encode(color, observation, obstacle=None):
                         cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 60, 255), 1, cv2.LINE_AA)
     if observation.box:
         x, y, w, h = observation.box
-        cv2.rectangle(image, (x, y), (x + w - 1, y + h - 1), (0, 170, 255), 2)
+        if observation.xyz is not None:
+            cv2.rectangle(image, (x, y), (x + w - 1, y + h - 1), (0, 170, 255), 2)
+        else:
+            cv2.rectangle(image, (x, y), (x + w - 1, y + h - 1), (160, 160, 160), 1)
     if observation.pixel:
         cv2.drawMarker(image, tuple(map(round, observation.pixel)), (255, 255, 255),
                        cv2.MARKER_CROSS, 11, 1)

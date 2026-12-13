@@ -50,15 +50,17 @@ async function refresh() {
     write('detail', s.detail);
     const t = s.target;
     write('target', s.camera !== 'live' ? 'Camera: ' + s.camera :
-      t && t.xyz ? 'Depth Z ' + metric(t.xyz[2]) +
+      t && t.xyz ? 'Target detected | Depth Z ' + metric(t.xyz[2]) +
       (t.body ? ' | Offset ' + metric(Math.abs(t.lateral_m)) +
         (t.lateral_m >= 0 ? ' left' : ' right') + ' | To grip ' + metric(t.to_grip_m) :
         ' | Camera offset ' + metric(Math.abs(t.xyz[0])) + (t.xyz[0] >= 0 ? ' right' : ' left')) :
-      'Target: ' + (t ? t.code.replaceAll('_', ' ') : 'waiting'));
+      !t ? 'Target waiting for camera' : t.code === 'target_absent' ? 'Target not detected' :
+      'Target unconfirmed | ' + t.code.replace(/^target_/, '').replaceAll('_', ' '));
     const o = s.obstacle;
     write('obstacle', s.camera === 'live' && o ?
       (o.xyz ? 'Obstacle: Z ' + metric(o.xyz[2]) + ' | X ' + (o.xyz[0] * 100 >= 0 ? '+' : '') + (o.xyz[0] * 100).toFixed(1) + ' cm' :
-       'Obstacle: ' + o.code.replaceAll('_', ' ')) : '');
+       o.code === 'target_absent' ? 'No orange obstacle detected' :
+       'Obstacle unconfirmed | ' + o.code.replace(/^target_/, '').replaceAll('_', ' ')) : '');
     write('pose', s.pose ? 'From start: ' + metric(Math.hypot(s.pose[0], s.pose[1])) +
       ' | Heading: ' + (s.pose[2] * 180 / Math.PI).toFixed(1) + '\\u00b0' : '');
     write('grip', s.grip ? 'Gripper: ' + s.grip.event.replaceAll('_', ' ') +

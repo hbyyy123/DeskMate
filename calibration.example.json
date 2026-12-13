@@ -36,10 +36,11 @@
     ],
     "roi": [
       0,
-      0.25,
+      0.18,
       1,
       1
     ],
+    "min_core_chroma": 16,
     "min_fill": 0.35,
     "max_aspect": 2.5,
     "min_aspect_hw": 0.55,
