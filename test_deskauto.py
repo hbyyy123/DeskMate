@@ -746,6 +746,23 @@ class VisionPickupTest(unittest.TestCase):
                 runner.search_360(lambda _sample: None)
             scan.assert_not_called()
 
+    def test_gyro_retries_motion_but_rejects_persistent_motion_or_faults(self):
+        retries = []
+        retry = lambda: retries.append(True)
+        with patch("timed_pickup.time.sleep"), patch.object(
+                timed_pickup.Yaw, "rate", side_effect=[-8, 8]*120 + [0.4]*241):
+            yaw = timed_pickup.Yaw(None, lambda: None, on_retry=retry)
+        self.assertAlmostEqual(0.4, yaw.bias)
+        self.assertEqual(1, len(retries))
+        with patch("timed_pickup.time.sleep"), patch.object(timed_pickup.Yaw, "rate", return_value=25):
+            with self.assertRaisesRegex(DemoError, "Keep the robot still"):
+                timed_pickup.Yaw(None, lambda: None, on_retry=retry)
+        self.assertEqual(3, len(retries))
+        with patch.object(timed_pickup.Yaw, "rate", side_effect=DemoError("I2C")):
+            with self.assertRaisesRegex(DemoError, "I2C"):
+                timed_pickup.Yaw(None, lambda: None, on_retry=retry)
+        self.assertEqual(3, len(retries))
+
     def test_blocking_obstacle_triggers_45deg_sqrt2_detour_and_two_segment_return(self):
         # Cup straight ahead at (0.75, 0.0), obstacle blocking slightly right at trigger zone (0.33, -0.02).
         runner, sim, view, run = self._make_harness(
@@ -876,6 +893,89 @@ class VisionPickupTest(unittest.TestCase):
         self.assertGreater(runner.detour_waypoint[1], 0.24)
         self.assertLess(math.hypot(runner.x_m, runner.y_m), 0.02)
 
+    def test_dropoff_accepts_small_settled_lift_offset_and_opens_after_pitch(self):
+        runner, sim, view, run = self._make_harness(
+            (0.55, 0.0), vp_overrides={"strict_grasp_check": False})
+        original = runner.nano.latest
+        def measured(timeout=0):
+            pitch, lift, jaw = original(timeout)
+            if sim.lift_pwm == 1680:
+                lift = 382
+            elif sim.lift_pwm == 1590:
+                lift = 388
+            return pitch, lift, jaw
+
+        runner.nano.latest = runner.feedback_guard = measured
+        run()
+        stages = [e["stage"] for e in view.events]
+        self.assertEqual(["Lift_restored", "Wrist_restored", "Jaw_open", "Complete"], stages[-4:])
+        self.assertIn("388, initial 382", view.events[-4]["detail"])
+        self.assertEqual([("lift", 1590), ("pitch", 1751), ("gripper", 550), ("gripper", 0)],
+                         sim.events[-5:-1])
+        self.assertEqual("timed_drive", sim.events[-1][0])
+        self.assertLess(sim.events[-1][2], 0)
+
+    def test_small_pitch_offset_rechecked_but_large_or_growing_error_rejected(self):
+        runner, sim, _, _ = self._make_harness((0.55, 0.0))
+        with patch("timed_pickup.pose_sample", side_effect=[(445, 0, 0), (446, 0, 0)]) as sample:
+            self.assertEqual((1900, 446), timed_pickup.restore_axis_adc(
+                runner.robot, "pitch", 0, 464, 1900, 1610, 1900, runner.guard))
+            self.assertEqual(2, sample.call_count)
+        for readings in ([(431, 0, 0)], [(453, 0, 0), (441, 0, 0)]):
+            with patch("timed_pickup.pose_sample", side_effect=readings):
+                with self.assertRaisesRegex(DemoError, "Could not restore original pitch"):
+                    timed_pickup.restore_axis_adc(
+                        runner.robot, "pitch", 0, 464, 1900, 1610, 1900, runner.guard)
+
+    def test_loaded_lift_can_finish_with_offset_but_stalled_lift_cannot(self):
+        runner, sim, view, _ = self._make_harness((0.55, 0.0))
+        with patch("timed_pickup.pose_sample", side_effect=[(435, 401, 290), (435, 402, 290)]):
+            self.assertEqual((1590, 402), timed_pickup.restore_axis_adc(
+                runner.robot, "lift", 1, 382, 1590, 1590, 1790, lambda: (435, 452, 290)))
+        with patch("timed_pickup.pose_sample", return_value=(435, 450, 290)):
+            with self.assertRaisesRegex(DemoError, "Could not restore original lift"):
+                timed_pickup.restore_axis_adc(
+                    runner.robot, "lift", 1, 434, 1590, 1590, 1790, lambda: (435, 450, 290))
+
+    def test_open_jaw_tolerates_small_offset_after_settling(self):
+        runner, sim, view, _ = self._make_harness((0.55, 0.0))
+        with patch.object(runner.nano, "jaw_sample", side_effect=[158, 121, 120]):
+            runner.open_jaw("Jaw_open")
+        self.assertEqual("Jaw_open", view.stage)
+        self.assertEqual([("gripper", 550), ("gripper", 0)], sim.events)
+
+    def test_restore_failure_does_not_open_or_reverse_even_with_non_strict_grasp(self):
+        runner, sim, view, run = self._make_harness(
+            (0.55, 0.0), vp_overrides={"strict_grasp_check": False})
+        original = vision_pickup.restore_axis_adc
+        def fail_pitch(robot, axis, *args):
+            if axis == "pitch":
+                raise DemoError("Nano feedback disconnected")
+            return original(robot, axis, *args)
+
+        with patch("vision_pickup.restore_axis_adc", side_effect=fail_pitch):
+            with self.assertRaisesRegex(DemoError, "Nano feedback disconnected"):
+                run()
+        self.assertEqual("Lift_restored", view.stage)
+        self.assertEqual(1, sim.events.count(("gripper", 550)))  # startup only
+        self.assertFalse(any(e[0] == "timed_drive" for e in sim.events))
+
+    def test_jaw_closure_replays_recorded_feedback_without_extra_median_waits(self):
+        # Measured D8 feedback from Button A run 5 (550 -> 1478 us).
+        readings = iter([107, 130, 141, 150, 177, 177, 186, 203, 211, 229, 233,
+                         241, 251, 255, 264, 271, 276, 290, 292])
+        runner, sim, _, _ = self._make_harness((0.55, 0.0))
+        with patch.object(runner.robot, "axis") as axis, \
+             patch.object(runner.nano, "jaw_sample", return_value=292) as median, \
+             patch("timed_pickup.time.sleep") as sleep:
+            guard = lambda: (435, 382, next(readings))
+            result = timed_pickup.close_gently(runner.robot, runner.nano, 550, 114, 1560,
+                                                104, guard, minimum_gap_adc=80)
+        self.assertEqual((1478, 292), result)
+        median.assert_called_once_with(0.030, guard)
+        self.assertTrue(all(c.args[1] <= 1560 for c in axis.call_args_list))
+        self.assertTrue(all(c.args[0] <= 0.055 for c in sleep.call_args_list))
+
     def test_scan_one_continuous_lap_at_different_battery_speeds(self):
         for direction, gain in ((-1, 0.4), (1, 0.8), (-1, 1.1), (-1, 1.2)):
             with self.subTest(direction=direction, gain=gain):
@@ -952,24 +1052,46 @@ class VisionPickupTest(unittest.TestCase):
                 runner.smooth_scan(lambda _s: None)
             motor.assert_called_once()
 
-    def test_wrist_restore_mismatch_in_non_strict_still_retreats(self):
+    def test_startup_always_opens_even_if_already_open_and_releases_pwm(self):
+        runner, sim, view, run = self._make_harness((0.5, 0.0), no_target=True)
+        with self.assertRaisesRegex(DemoError, "No target"):
+            run()
+        self.assertEqual([("gripper", 550), ("gripper", 0)], sim.events)
+
+    def test_slow_open_waits_for_arrival_and_jam_stops_before_motion(self):
+        runner, sim, view, run = self._make_harness((0.5, 0.0))
+        with patch.object(runner.nano, "jaw_sample", side_effect=[246, 155, 104]):
+            runner.open_jaw("Startup_open")
+        self.assertEqual([("gripper", 550), ("gripper", 0)], sim.events)
+        sim.events.clear()
+        with patch.object(runner.nano, "jaw_sample", return_value=244):
+            with self.assertRaisesRegex(DemoError, "full open.*244"):
+                run()
+        self.assertEqual([("gripper", 550), ("gripper", 0)], sim.events)
+
+    def test_startup_preserves_current_pitch_angle_without_lowering(self):
         runner, sim, view, run = self._make_harness(
             (0.55, 0.0),
             vp_overrides={"strict_grasp_check": False},
         )
-        orig_restore = vision_pickup.restore_axis_adc
+        orig_latest = runner.nano.latest
 
-        def fail_pitch(robot, axis, index, target, pulse, minimum, maximum, watch):
-            if axis == "pitch":
-                raise DemoError("Could not restore original pitch: target 464, measured 457 ADC")
-            return orig_restore(robot, axis, index, target, pulse, minimum, maximum, watch)
+        def high_pitch_latest(timeout=0):
+            pitch, lift, jaw = orig_latest(timeout)
+            if sim.pitch_pwm in (1700, 1844):
+                pitch = 475
+            return (pitch, lift, jaw)
 
-        with patch("vision_pickup.restore_axis_adc", side_effect=fail_pitch):
-            run()
+        runner.nano.latest = high_pitch_latest
+        runner.feedback_guard = high_pitch_latest
+        run()
         stages = [e["stage"] for e in view.events]
-        self.assertIn("Wrist_restored", stages)
+        self.assertNotIn("Startup_reset", stages)
+        self.assertTrue(any("475," in e["detail"] for e in view.events if e["stage"] == "Initial"))
+        self.assertEqual([("gripper", 550), ("gripper", 0)], sim.events[:2])
         self.assertIn("Complete", stages)
-        self.assertTrue(any(e[0] == "timed_drive" and e[2] < 0 for e in sim.events))
+        pitch_events = [e for e in sim.events if e[0] == "pitch"]
+        self.assertEqual([("pitch", 1900)], pitch_events[:1])
 
 
 class VisionTest(unittest.TestCase):
@@ -1385,6 +1507,7 @@ class TimedPickupReleaseTest(unittest.TestCase):
         carry_release_idx = events.index(("gripper", 0), lift_idx)
         self.assertGreater(carry_release_idx, lift_idx)
         self.assertGreater(open_idx, carry_release_idx)
+        self.assertEqual(["lift", "pitch", "gripper"], [e[0] for e in events[open_idx-2:open_idx+1]])
         jaw_events = [e for e in events if e[0] == "gripper"]
         self.assertEqual([("gripper", 550), ("gripper", 0)], jaw_events[-2:])
 

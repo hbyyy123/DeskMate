@@ -644,40 +644,39 @@ class VisionPickup:
             self.stage("Final_approach", f"Slow blind gyro advance {final_s:.1f} s at PWM {final_pwm}")
         return self.yaw.angle, None
 
+    def open_jaw(self, stage):
+        """Drive to the calibrated full-open stop, then unload the D8 servo."""
+        pulse = self.config["gripper_open_us"]
+        expected = self.config["gripper_open_adc"]
+        self.robot.axis("gripper", pulse, self.guard)
+        try:
+            # The Romi acknowledgement confirms the pulse, not mechanical arrival.
+            # Allow extra travel time when starting closed on battery power.
+            for settle, tolerance in ((0.25, 15), (0.15, 15), (0.15, 20)):
+                opened = self.nano.jaw_sample(settle, self.guard)
+                if abs(opened - expected) <= tolerance:
+                    self.stage(stage, f"{pulse} us, jaw ADC {opened}")
+                    return
+            raise DemoError(f"Jaw did not reach full open at {pulse} us: {opened} ADC, expected {expected} +/-20")
+        finally:
+            if self.robot.signature == RELEASE_SIGNATURE:
+                self.robot.axis("gripper", 0, self.guard)
+
     def run(self):
         cfg = self.config
         open_us = cfg["gripper_open_us"]
         open_adc = cfg["gripper_open_adc"]
         close_limit = cfg.get("gripper_close_limit_us") or 1008
 
+        # Button A accepts the staged arm pose. Sample after releasing jaw PWM
+        # so passive jaw positions do not look like a change during the sweep.
+        self.open_jaw("Startup_open")
         initial = pose_sample(self.guard)
-        pitch_reset = False
-        lift_reset = False
-        if not 405 <= initial[0] <= 460:
-            self.robot.axis("pitch", cfg["pitch_pickup_us"], self.guard)
-            pitch_reset = True
-        if not 400 <= initial[1] <= 455:
-            self.robot.axis("lift", cfg["lift_down_us"], self.guard)
-            lift_reset = True
-        if pitch_reset or lift_reset:
-            pose_sample(self.guard, 0.45)
-            settled = pose_sample(self.guard, 0.25)
-            self.stage("Startup_reset", f"Arm homed {initial} to {settled} ADC")
-            initial = settled
-        if initial[2] <= open_adc + 12:
-            self.stage("Startup_open", f"Jaw already open at {initial[2]} ADC")
-        else:
-            self.robot.axis("gripper", open_us, self.guard)
-            opened = self.nano.jaw_sample(0.25, self.guard)
-            if abs(opened - open_adc) > 15:
-                raise DemoError(f"Could not verify calibrated open jaw: {opened} ADC")
-            initial = initial[:2] + (opened,)
-        if self.robot.signature == RELEASE_SIGNATURE:
-            self.robot.axis("gripper", 0, self.guard)
         self.stage("Initial", f"pitch/lift/jaw ADC = {initial}")
 
         def preserve_start(sample):
-            if any(abs(before - after) > 25 for before, after in zip(initial, sample)):
+            if (abs(initial[0] - sample[0]) > 35 or abs(initial[1] - sample[1]) > 35
+                    or abs(initial[2] - sample[2]) > 45):
                 raise DemoError(f"Starting pose drifted before pickup: {initial} to {sample}")
 
         found = self.search_360(preserve_start)
@@ -692,12 +691,14 @@ class VisionPickup:
             self.continuous_approach(found, preserve_start, check_obstacle=False)
 
         strict_grasp = bool(self.vp["strict_grasp_check"])
+        closing_started = time.monotonic()
         pulse, contact = close_gently(
             self.robot, self.nano, open_us, open_adc, close_limit,
             self.guard()[2], self.guard, cfg.get("contact_gap_adc") or 35,
             require_plateau=strict_grasp,
         )
-        self.stage("Contact", f"Jaw plateau at {pulse} us and {contact} ADC")
+        self.stage("Contact", f"Jaw closure in {time.monotonic() - closing_started:.2f} s, "
+                   f"{pulse} us, {contact} ADC")
         backoff_us = cfg.get("hold_backoff_us")
         backoff = (backoff_us, backoff_us + 12, backoff_us + 24) if backoff_us is not None else (38, 50, 62)
         relaxed_jaw = ease_grip(
@@ -710,7 +711,8 @@ class VisionPickup:
         wrist, _, tilted_jaw = pose_sample(self.guard, 0.14)
         jaw_low = max(open_adc + 30, min(contact, relaxed_jaw) - 35)
         jaw_high = max(contact, relaxed_jaw) + 30
-        if wrist < initial[0] + 12 or (strict_grasp and not jaw_low <= tilted_jaw <= jaw_high):
+        min_rise = 12 if strict_grasp or initial[0] <= 460 else (-5 if initial[0] >= 485 else 4)
+        if wrist < initial[0] + min_rise or (strict_grasp and not jaw_low <= tilted_jaw <= jaw_high):
             raise DemoError(f"Wrist or jaw did not settle after tilt: {wrist}, {tilted_jaw}")
         self.stage("Wrist_up", f"{cfg['pitch_up_us']} us, pitch ADC {wrist}")
 
@@ -743,36 +745,24 @@ class VisionPickup:
         return_heading = self._drive_to_point(0.0, 0.0, "origin")
 
         start_lift = cfg["lift_down_us"]
-        lift_guess = start_lift if lift_reset else start_lift + 3 * (initial[1] - 423)
+        lift_guess = int(clamp(start_lift + 3 * (initial[1] - 423), start_lift - 90, start_lift + 110))
         pulse, actual = restore_axis_adc(
             self.robot, "lift", 1, initial[1], lift_guess,
             start_lift - 90, start_lift + 110, active_hold_guard
         )
-        self.stage("Lift_restored", f"{pulse} us, lift ADC {actual}")
-        self.robot.axis("gripper", open_us, self.guard)
-        opened = self.nano.jaw_sample(0.30, self.guard)
-        if abs(opened - open_adc) > 15:
-            raise DemoError(f"Jaw did not reach calibrated open position: {opened}")
-        if self.robot.signature == RELEASE_SIGNATURE:
-            self.robot.axis("gripper", 0, self.guard)
-        self.stage("Jaw_open", f"{open_us} us, jaw ADC {opened}")
+        self.stage("Lift_restored", f"{pulse} us, lift ADC {actual}, initial {initial[1]}")
         start_pitch = cfg["pitch_pickup_us"]
         pitch_max = max(start_pitch + 110, min(cfg["pitch_up_us"], start_pitch + 200))
         pitch_guess = int(clamp(
-            start_pitch if pitch_reset else start_pitch + 3 * (initial[0] - 427),
+            start_pitch + 3 * (initial[0] - 427),
             start_pitch - 90, pitch_max,
         ))
-        try:
-            pulse, actual = restore_axis_adc(
-                self.robot, "pitch", 0, initial[0], pitch_guess,
-                start_pitch - 90, pitch_max, self.guard
-            )
-            self.stage("Wrist_restored", f"{pulse} us, pitch ADC {actual}")
-        except DemoError as exc:
-            if strict_grasp:
-                raise
-            actual = self.guard()[0]
-            self.stage("Wrist_restored", f"{pitch_guess} us best-effort ({exc}; now {actual} ADC)")
+        pulse, actual = restore_axis_adc(
+            self.robot, "pitch", 0, initial[0], pitch_guess,
+            start_pitch - 90, pitch_max, active_hold_guard
+        )
+        self.stage("Wrist_restored", f"{pulse} us, pitch ADC {actual}, initial {initial[0]}")
+        self.open_jaw("Jaw_open")
         reverse_limit = encoder_counts(30, self.diameter)
         timed_drive(self.robot, self.yaw, return_heading, 1, -reverse_limit,
                     int(self.vp["pwm"]), self.guard)
@@ -799,16 +789,19 @@ def run_vision_cycle(args, raw_config, vp_cfg, view, *, wait_enter=False):
             return sample
 
         check_voltage(alarm)
+        view.report("Preparing", "Button accepted, waiting for fresh arm feedback" if
+                    getattr(args, "wait_button", False) else "Waiting for fresh arm feedback")
         check_feedback(nano.refresh(5))
         if wait_enter:
             view.report("Ready", "Clear path around robot; press Enter to start 360 scan")
             input("Press Enter to start 360-degree visual pickup, Ctrl+C to abort: ")
             wait_fresh_camera(view)
             check_feedback(nano.refresh(5))
-        else:
-            time.sleep(0.30)
-            check_feedback(nano.refresh(5))
-        with calibrated_yaw(bus, feedback_guard) as yaw:
+        def on_retry():
+            view.report("Calibrating", "Motion detected, retrying gyro calibration. Keep robot still")
+
+        view.report("Calibrating", "Keep robot still while the gyro is zeroed")
+        with calibrated_yaw(bus, feedback_guard, on_retry=on_retry) as yaw:
             try:
                 VisionPickup(robot, nano, raw_config, vp_cfg, view, yaw, feedback_guard).run()
             except (Exception, KeyboardInterrupt):

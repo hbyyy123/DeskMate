@@ -26,16 +26,22 @@ def clamp(value, lower, upper):
 class Yaw:
     address = 0x6B
 
-    def __init__(self, bus, watch):
+    def __init__(self, bus, watch, *, on_retry=None):
         self.bus = bus
-        readings = []
-        for _ in range(240):
-            watch()
-            readings.append(self.rate())
-            time.sleep(0.005)
-        self.bias = statistics.mean(readings)
-        if statistics.pstdev(readings) > 1.2 or abs(self.bias) > 15:
-            raise DemoError("Keep the robot still while the gyroscope is zeroed")
+        # A button press can disturb the first window. Only retry motion,
+        # never I2C, voltage or arm feedback failures.
+        for attempt in range(3):
+            readings = []
+            for _ in range(240):
+                watch()
+                readings.append(self.rate())
+                time.sleep(0.005)
+            self.bias = statistics.mean(readings)
+            if statistics.pstdev(readings) <= 1.2 and abs(self.bias) <= 15:
+                break
+            if on_retry is None or attempt == 2:
+                raise DemoError("Keep the robot still while the gyroscope is zeroed")
+            on_retry()
         self.angle = 0.0
         self.timestamp = time.monotonic()
         self.velocity = self.rate() - self.bias
@@ -70,7 +76,7 @@ class Yaw:
 
 
 @contextlib.contextmanager
-def calibrated_yaw(bus, watch):
+def calibrated_yaw(bus, watch, *, on_retry=None):
     address = Yaw.address
     if bus.read_byte_data(address, 0x0F) != 0x69:
         raise DemoError("Romi LSM6DS33 gyroscope did not identify itself")
@@ -80,7 +86,7 @@ def calibrated_yaw(bus, watch):
         bus.write_byte_data(address, common_register, common | 0x44)
         bus.write_byte_data(address, gyro_register, 0x88)  # 1.66 kHz, +/-1000 degrees/sec.
         time.sleep(0.15)
-        yield Yaw(bus, watch)
+        yield Yaw(bus, watch, on_retry=on_retry)
     finally:
         bus.write_byte_data(address, gyro_register, gyro)
         bus.write_byte_data(address, common_register, common)
@@ -166,14 +172,28 @@ def pose_sample(watch, seconds=0.26):
 
 
 def restore_axis_adc(robot, axis, index, target, pulse, minimum, maximum, watch):
-    for _ in range(4):
+    pulse = clamp(pulse, minimum, maximum)
+    before = watch()[index]
+    # A tolerance wider than the lift stroke must not accept a stalled arm.
+    # For a raised arm require at least half the measured travel back down.
+    max_lift = target + max(8, (before - target) // 2)
+
+    def settled(value, tolerance):
+        return (abs(target - value) <= tolerance
+                and (axis != "lift" or value <= max_lift))
+
+    for attempt in range(4):
         robot.axis(axis, pulse, watch)
         actual = pose_sample(watch, 0.40)[index]
-        error = target - actual
-        if abs(error) <= 5:
+        if settled(actual, 8):
             return pulse, actual
-        next_pulse = min(maximum, max(minimum, pulse + round(error * 3)))
-        if next_pulse == pulse:
+        next_pulse = clamp(pulse + round((target - actual) * 3), minimum, maximum)
+        if next_pulse == pulse or attempt == 3:
+            # Do not push past calibrated endpoints for a small loaded offset.
+            if settled(actual, 20):
+                actual = pose_sample(watch, 0.20)[index]
+                if settled(actual, 20):
+                    return pulse, actual
             break
         pulse = next_pulse
     raise DemoError(f"Could not restore original {axis}: target {target}, measured {actual} ADC")
@@ -188,11 +208,10 @@ def close_gently(robot, nano, open_us, open_adc, close_limit, initial_adc, guard
         step = 68 if previous < minimum_contact_adc - 20 else 42
         pulse = min(pulse + step, close_limit)
         robot.axis("gripper", pulse, guard)
-        if previous < minimum_contact_adc - 15:
-            time.sleep(0.025)
-            actual = guard()[2]
-        else:
-            actual = nano.jaw_sample(0.022, guard)
+        # The Nano reports every ~40 ms. Sample the moving jaw once per
+        # step, reserving the slower three-reading median for suspected contact.
+        time.sleep(0.025 if previous < minimum_contact_adc - 15 else 0.055)
+        actual = guard()[2]
         print(f"JAW {pulse} us: {previous} -> {actual} ADC", flush=True)
         if actual >= minimum_contact_adc and abs(actual - previous) <= 3:
             confirmed = nano.jaw_sample(0.030, guard)
@@ -470,6 +489,11 @@ def pickup_with_heading(robot, nano, config, pwm, yaw, guard, initial_pose, resu
     pulse, actual = restore_axis("lift", 1, initial[1], lift_guess,
                                  start_lift - 90, start_lift + 110, hold_guard)
     stage("lift restored", f"{pulse} us, lift ADC {actual}, initial {initial[1]}")
+    start_pitch = config["pitch_pickup_us"]
+    pitch_guess = start_pitch if pitch_reset else start_pitch + 3 * (initial[0] - 427)
+    pulse, actual = restore_axis("pitch", 0, initial[0], pitch_guess,
+                                 start_pitch - 90, start_pitch + 110, hold_guard)
+    stage("wrist restored", f"{pulse} us, pitch ADC {actual}, initial {initial[0]}")
     robot.axis("gripper", open_us, guard)
     opened = nano.jaw_sample(0.30, guard)
     if abs(opened - config["gripper_open_adc"]) > 15:
@@ -477,11 +501,6 @@ def pickup_with_heading(robot, nano, config, pwm, yaw, guard, initial_pose, resu
     if robot.signature == RELEASE_SIGNATURE:
         robot.axis("gripper", 0, guard)
     stage("jaw open", f"{open_us} us, jaw ADC {opened}")
-    start_pitch = config["pitch_pickup_us"]
-    pitch_guess = start_pitch if pitch_reset else start_pitch + 3 * (initial[0] - 427)
-    pulse, actual = restore_axis("pitch", 0, initial[0], pitch_guess,
-                                 start_pitch - 90, start_pitch + 110, guard)
-    stage("wrist restored", f"{pulse} us, pitch ADC {actual}, initial {initial[0]}")
     counts = timed_drive(robot, yaw, 180, 1, -reverse_limit, pwm, guard)
     stage("complete", f"1 s reverse, wheel counts {counts}, STOP acknowledged")
 
