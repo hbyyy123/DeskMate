@@ -6,7 +6,9 @@ __pycache__/
 .pytest_cache/
 
 # Local handoff notes, runtime logs, locks, and machine-local calibration
-CODEX_HANDOFF.md
+*HANDOFF*.md
+EXPERIMENT_AND_USAGE.md
+DESKMATE_TRIAL_*.txt
 .timed_pickup.lock
 button_attempts.log
 *.last.log

@@ -4,31 +4,43 @@ DeskMate uses an Intel RealSense D435 RGB-D camera, a Raspberry Pi controller, a
 
 A systemd service (`deskmate-pickup.service`) runs the system completely offline on boot (triggered by Romi **Button A**) while serving a live color camera stream, target overlay, and stage telemetry on port `8080` whenever connected to a hotspot or local network.
 
-For detailed Chinese experiment logs and step-by-step lab notes, see [EXPERIMENT_AND_USAGE.md](EXPERIMENT_AND_USAGE.md).
+## Troubleshooting a pickup
+
+| Symptom | What to check |
+| --- | --- |
+| A green object appears in the preview but the robot keeps searching | `Target detected` describes one RGB-D frame. The controller checks several frames for a consistent position before it accepts the cup. `Target_locked` marks the transition to approach. The orange obstacle has its own status line. |
+| The robot pauses after a detour or loses the cup during a turn | Look for `Detour_drive`, then `Reacquiring` with the wheel counts and opposite scan direction. If the STOP acknowledgement is missing, the controller retries STOP within the original timeout. A persistent fault ends the run. In `Scan_end`, compare the peak vote count with the number of valid frames. |
+| Button A appears unresponsive or placement stops early | Check for `Ready` before pressing A. `Preparing` confirms the press. Keep the base still during `Calibrating`. Check `Startup_open` before travel and `Lift_restored`, `Wrist_restored`, then `Jaw_open` at drop-off. If a step fails, read the last `Stopped` event before retrying. |
+
+Use the live page or inspect the service log on the Pi with `journalctl -u deskmate-pickup.service -b -n 100 --no-pager`.
 
 ## Key Entry Points
 
-- **`vision_pickup.py`**: Main autonomous workflow — 360° smooth scan, centering, continuous 50 Hz gyroscope approach with live D435 heading trim, one-time lateral check below `check_z_m` (`0.29 m`), seamless blind `0.7 s` slow finish (`PWM 80`) from `handoff_z_m` (`0.255 m`), gentle plateau grasp, wrist tilt (`pitch_up_us`), lift, D8 passive PWM release (`gripper = 0`), U-turn, return to origin, unload, and `1 s` reverse. Supports `--wait-button` for offline Button A operation.
+- **`vision_pickup.py`**: Main autonomous workflow — 360° smooth scan, centering, continuous 50 Hz gyroscope approach with live D435 heading trim, one-time lateral check below `check_z_m` (`0.29 m`), seamless blind `0.5 s` slow finish (`PWM 80`) from `handoff_z_m` (`0.255 m`), gentle plateau grasp, wrist tilt (`pitch_up_us`), lift, D8 passive PWM release (`gripper = 0`), U-turn, return to origin, unload, and `1 s` reverse. Supports `--wait-button` for offline Button A operation.
 - **`timed_pickup.py`**: Shared 50 Hz gyroscope motion primitives (`count_drive`, `timed_drive`, `turn_to`), gentle contact detection (`close_gently`), stall-relief easing (`ease_grip`), and Button A daemon loop (`wait_for_button`), plus standalone timed pickup mode.
 - **`deskvision.py`**: D435 RGB-D alignment, HSV segmentation, contour filtering (`single_target` mode supports close targets touching the bottom edge of the ROI), depth outlier rejection, and optical-to-body calibration (`fit_camera_to_body`).
 - **`deskauto.py`**: HTTP live preview server (`/` and `/status.json`), geometry model, and legacy step-based auto controller.
 - **`robot.py`**: I²C driver for Romi firmware (`0xD5`–`0xD8`), Nano serial potentiometer reader, safety guards (undervoltage, feedback saturation, stall detection), and CLI utilities (`status`, `feedback`, `move`, `turn`, `axis`, `grasp`, `straight`, `auto`).
 - **`RomiDemo/RomiDemo.ino`** & **`NanoFeedback/NanoFeedback.ino`**: Arduino sketches for Romi 32U4 (`0xD8` continuous steering + `pulse == 0` PWM release) and Nano 3-axis analog feedback (115200 baud CSV: `pitch,lift,gripper`).
-- **`test_deskauto.py`**: Offline unit and regression test suite (`34` tests, no hardware required).
+- **`test_deskauto.py`**: Offline unit and regression test suite (no hardware required).
 
 ## Offline Operation & Live Camera Preview
 
 ### 1. Fully Offline Mode (No Laptop / No Wi-Fi Required)
 1. Power the Raspberry Pi via its dedicated USB-C power bank and turn on the Romi battery pack (with the `5V -> RPISHDN` isolation jumper installed).
 2. Wait ~20–30 seconds for boot and `deskmate-pickup.service` initialization.
-3. Place the target cup/object within ~30–90 cm on a clear flat surface, then press **Button A** on the Romi once to execute a full pickup-and-return cycle.
-4. After returning and releasing the object, the service automatically returns to `Ready` for the next Button A press.
+3. Set the arm height and wrist angle for pickup. Place the cup about 30-90 cm away on a clear flat surface. Press **Button A** once. The jaws move to the calibrated full-open position on every run. The wrist and lift stay at the staged pose until grasping.
+4. If the cup is already visible, the robot centers it directly. Otherwise it sweeps in one direction up to a full turn (365 degrees including overlap). The gyro adjusts the starting `search_pwm` (56 by default) toward 42 degrees per second, slowing toward 32 when two observations agree and time permits. A right detour starts a left sweep and a left detour starts a right sweep.
+   - A new cup requires four agreeing observations in five frames spanning at least 0.15 s. A centered cup confirmed at rest can be approached immediately.
+   - If confirmation comes after the robot has turned past the cup, it stops and checks the bearing again. After a turn, two of three fresh stationary frames must match the confirmed cup. If the check fails, the robot resumes the same sweep for the remaining angle, with at most three retries. A full sweep without a lock ends with one more stationary check.
+5. With the example configuration, an orange obstacle within 14.5 cm of the path center and at least 4 cm in front of the cup triggers a 45° detour at 34 cm. An obstacle already closer than 22 cm in the path stops the run. After a detour, the robot returns via the saved waypoint. At the origin it lowers the arm, restores the starting wrist angle, opens the jaws, then reverses for one second. Check `Contact` for closure time.
+6. The service returns to `Ready` after release or a failed attempt. To check a full sweep, remove the cup and look for `Scan_end` in `journalctl -u deskmate-pickup.service`. A full turn with `locked=False` followed by `No target confirmed` is expected in this test.
 
 ### 2. Live Browser View Over PC Hotspot
 Because `deskmate-pickup.service` binds to `0.0.0.0:8080` on boot:
 1. Enable your PC's mobile hotspot so the Pi connects automatically.
 2. Open `http://<pi-ip>:8080/` directly in any browser (no SSH tunnel required).
-3. The page displays the live D435 RGB stream with bounding box & crosshair, current stage, `Depth Z` and lateral offset, estimated pose/heading, and recent events.
+3. The page displays the live D435 RGB stream, current stage, `Depth Z`, lateral offset, pose and recent events. A yellow box indicates a measurable target in the current frame. Gray boxes mark rejected candidates. The orange obstacle has a separate status line. Look for `Target locked` in the task stages to confirm that the robot accepted the cup for approach. In `Ready`, the service waits for Button A even when a cup is visible.
 
 ## Wiring & Power Isolation
 
@@ -73,7 +85,8 @@ Ensure udev permissions allow the `plugdev` group access to Intel RealSense `808
    ```
 3. With drive wheels raised, verify forward wheel sign (`move 3 --pwm 150`), U-turn accuracy (`turn 180`), and safe servo limits (`axis`).
 4. Copy `calibration.example.json` to `calibration.json` on the Pi and fill in your measured servo endpoints (`lift_down_us`, `lift_up_us`, `pitch_pickup_us`, `pitch_up_us`, `gripper_open_us`, `gripper_open_adc`, `gripper_close_limit_us`, `contact_gap_adc`), `vision` HSV thresholds/ROI, and `vision_pickup` tuning (`handoff_z_m`, `handoff_cam_x_m`, `check_z_m`, `final_approach_s`, `final_pwm`, `pwm`, `fast_pwm`).
-5. Install the systemd service (`deskmate-pickup.service`):
+5. If upgrading an existing calibration, merge the example's green-cup settings (`vision.roi` of `[0, 0.18, 1, 1]`, `min_core_chroma` of 16) and `vision_pickup.search_pwm` of 56 into your local file. Keep the measured servo endpoints and camera offsets for your robot.
+6. Adjust the service user, project path and Python module path in `deskmate-pickup.service` to match your Pi. Install the service with the following commands.
    ```bash
    sudo cp deskmate-pickup.service /etc/systemd/system/
    sudo systemctl daemon-reload
