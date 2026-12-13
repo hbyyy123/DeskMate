@@ -57,6 +57,7 @@ class VisionPickupTest(unittest.TestCase):
         view = View()
 
         class SimState:
+            now = 10.0
             x = 0.0
             y = 0.0
             yaw_deg = 0.0
@@ -106,7 +107,7 @@ class VisionPickupTest(unittest.TestCase):
             def steer(self, control, guard):
                 elapsed = 0.0
                 counts = [0, 0]
-                for _ in range(120):
+                for _ in range(180):
                     push_frames()
                     guard()
                     out = control(elapsed, tuple(counts))
@@ -116,12 +117,12 @@ class VisionPickupTest(unittest.TestCase):
                     if left_p == 0 and right_p == 0:
                         FakeYaw.velocity = 0.0
                     else:
-                        step = (right_p - left_p) * 0.08
+                        step = (right_p - left_p) * 0.4 / 15
                         sim.yaw_deg += step
-                        FakeYaw.velocity = step * 5.0
-                        counts[0] += left_p
-                        counts[1] += right_p
-                    elapsed += 0.20
+                        FakeYaw.velocity = step * 15
+                        counts[0] += round(left_p / 3)
+                        counts[1] += round(right_p / 3)
+                    elapsed += 1 / 15
                 return tuple(counts)
 
         class FakeNano:
@@ -173,15 +174,15 @@ class VisionPickupTest(unittest.TestCase):
             return Observation("target", (ox, 0.05, oz), (90, 90, 15, 15), (97, 97), 120)
 
         def push_frames(_t=None):
-            now = time.monotonic()
+            # Distinct camera frames must advance even on coarse host clocks.
+            sim.now += _t if _t else 1 / 15
             with view.ready:
-                view.frames.append((now + 0.001, observe()))
+                view.frames.append((sim.now, observe()))
                 obs_item = observe_obstacle()
                 if obs_item is not None:
-                    view.obstacles.append((now + 0.001, obs_item))
+                    view.obstacles.append((sim.now, obs_item))
                 view.ready.notify_all()
 
-        orig_wait = view.ready.wait
         view.ready.wait = lambda timeout=None: (push_frames(), True)[1]
 
         def fake_turn(_robot, _yaw, target, _limit, guard, **_kw):
@@ -240,7 +241,7 @@ class VisionPickupTest(unittest.TestCase):
 
         def run():
             push_frames()
-            with patch("vision_pickup.time.sleep", side_effect=push_frames), \
+            with patch("vision_pickup.time.monotonic", side_effect=lambda: sim.now), \
                  patch("timed_pickup.time.sleep", side_effect=push_frames), \
                  patch("vision_pickup.turn_to", side_effect=fake_turn), \
                  patch("vision_pickup.count_drive", side_effect=fake_count_drive), \
@@ -502,53 +503,248 @@ class VisionPickupTest(unittest.TestCase):
         self.assertLess(turns[0], 0.0)  # First turn goes right (negative yaw) immediately
         self.assertTrue(any("RIGHT" in e["detail"] for e in view.events))
 
-    def test_smooth_scan_resumes_scanning_if_initial_glimpse_vanishes(self):
-        view = View()
-        vp_cfg = vision_pickup.vision_pickup_settings({})
-        config = {"wheel_diameter_mm": 70}
+    def test_confidence_window_rejects_brief_stale_and_inconsistent_targets(self):
+        point = (0.04, 0.0, 0.64)
+        for outlier in (None, (0.3, 0.0, 0.64), (0.04, 0.3, 0.64), (0.04, 0.0, 0.29)):
+            window = vision_pickup.TargetWindow((0.03, 0.03, 0.03))
+            for i, sample in enumerate((point, point, outlier, outlier, point, point, point)):
+                self.assertFalse(window.add(i / 15, sample))
+            self.assertFalse(window.add(6 / 15, point))  # duplicate
+            self.assertEqual(4, len(window.add(7 / 15, point)))
+            self.assertFalse(window.add(1.1, point))  # previous track has expired
 
-        class FakeYaw:
-            angle = 0.0
-            velocity = 0.0
-            def check_update_timing(self): pass
-            def reset_update_timing(self): pass
-            def update(self): pass
+    def test_three_frame_green_flash_does_not_interrupt_sweep(self):
+        runner, sim, view, _ = self._make_harness((0.5, 0.0))
+        def steer(control, guard):
+            for i in range(76):
+                sim.now += 1 / 15
+                sim.yaw_deg = -5 * i
+                obs = (Observation("target", (0.036, 0.05, 0.6)) if i % 10 < 3
+                       else Observation("target_absent"))
+                view.frames.append((sim.now, obs))
+                guard()
+                out = control(i / 15, (i * 30, -i * 30))
+                if out is None:
+                    self.assertGreaterEqual(-sim.yaw_deg, 365)
+                    return
+                self.assertGreater(out[0], 0)
+                self.assertLess(out[1], 0)
+            self.fail("Sweep failed to stop")
+        runner.robot.steer = steer
+        with patch("vision_pickup.time.monotonic", side_effect=lambda: sim.now):
+            self.assertFalse(runner.smooth_scan(lambda _s: None))
 
-        yaw = FakeYaw()
-        calls = {"n": 0}
+    def test_scan_ignores_repeated_frame_glimpses_misses_and_depth_jumps(self):
+        runner, sim, view, _ = self._make_harness((0.5, 0.0))
+        outputs = []
+        def steer(control, guard):
+            # One isolated glimpse, a repeated frame, then unrelated depths.
+            for tick, z in enumerate((0.5, None, None, 0, 0.3, 0.7, 0.7, 0, 0.7, 0.7)):
+                sim.now += 1 / 15
+                sim.yaw_deg = -tick
+                if z is not None:
+                    obs = (Observation("target", (0.036, 0.05, z)) if z
+                           else Observation("target_absent"))
+                    view.frames.append((sim.now, obs))
+                guard()
+                outputs.append(control(tick / 15, (tick, -tick)))
+                if outputs[-1] is None:
+                    break
 
-        class FakeRobot:
-            def steer(self, control, _guard):
-                # Step 1: yaw=0 sees a brief disappearing glimpse (+1 deg);
-                # Step 2..6: target vanishes for >0.75 s -> must resume scanning;
-                # Step 7..9: real target appears at yaw=-90 deg and stays visible.
-                seq = (
-                    (0.0, (0, 0), 0.0, True),
-                    (0.2, (0, 0), 0.0, False),
-                    (0.5, (0, 0), 0.0, False),
-                    (0.8, (0, 0), 0.0, False),
-                    (1.0, (0, 0), 0.0, False),
-                    (1.2, (100, -100), -90.0, True),
-                    (1.4, (100, -100), -90.0, True),
-                    (1.6, (100, -100), -90.0, True),
-                )
-                for elapsed, counts, angle, seen in seq:
-                    yaw.angle = angle
-                    now = time.monotonic()
-                    obs = (Observation("target", (vp_cfg["handoff_cam_x_m"], 0.05, 0.45), (0, 0, 10, 15), (5, 7), 50)
-                           if seen else Observation("target_absent"))
-                    with view.ready:
-                        view.frames.append((now + 0.01, obs))
-                    calls["n"] += 1
-                    out = control(elapsed, counts)
-                    if out is None:
-                        return counts
-                return (100, -100)
+        runner.robot.steer = steer
+        with patch("vision_pickup.time.monotonic", side_effect=lambda: sim.now):
+            self.assertTrue(runner.smooth_scan(lambda _s: None))
+        self.assertEqual(10, len(outputs))
+        self.assertIsNone(outputs[-1])
+        self.assertTrue(all(left > 0 > right for left, right in outputs[:-1]))
 
-        runner = vision_pickup.VisionPickup(FakeRobot(), None, config, vp_cfg, view, yaw, lambda: (440, 415, 110))
-        self.assertTrue(runner.smooth_scan(lambda _s: None))
-        self.assertEqual(-90.0, yaw.angle)
-        self.assertGreaterEqual(calls["n"], 7)
+    def test_detour_starts_opposite_sweep_before_stationary_centering(self):
+        for obstacle_x, expected_turn, expected_scan in ((-0.03, -45, 1), (0.03, 45, -1)):
+            with self.subTest(obstacle_x=obstacle_x):
+                runner, sim, view, _ = self._make_harness(
+                    (0.8, 0), vp_overrides={"search_direction": -expected_scan})
+                # Even a convincing object at the wrong edge must not pick the scan direction.
+                wrong = (0.036 + expected_scan * 0.17, 0.0, 0.5)
+                view.frames.append((time.monotonic(), Observation("target", wrong)))
+                order = []
+                def miss(*args, **kwargs):
+                    order.append("scan")
+                    return False
+                with patch.object(runner, "turn_by", return_value=expected_turn) as turn, \
+                     patch.object(runner, "drive_cm"), \
+                     patch.object(runner, "acquire_target", side_effect=lambda *a, **k: order.append("check")), \
+                     patch.object(runner, "smooth_scan", side_effect=miss) as scan:
+                    with self.assertRaisesRegex(DemoError, "No target"):
+                        runner._execute_detour(((0.0, 0.0, 0.33), obstacle_x), lambda _: None)
+                turn.assert_called_once_with(expected_turn, runner.vision_guard)
+                self.assertEqual(["scan", "check"], order)
+                scan.assert_called_once()
+                self.assertEqual(expected_scan, scan.call_args.kwargs["scan_dir"])
+
+    def test_detour_stop_handshake_gates_left_rescan_without_replaying_drive(self):
+        # Replay a right detour with real drive control, steering and STOP polling.
+        for dropped in (1, 99):
+            with self.subTest(dropped=dropped):
+                runner, sim, view, _ = self._make_harness(
+                    (0.816, 0.0), vp_overrides={"obstacle_detour_trim_cm": 22.0})
+                sim.yaw_deg = -45
+                writes = []
+                robot = Robot.__new__(Robot)
+                robot.seq = 5
+                robot.signature = RELEASE_SIGNATURE
+                def send(op):
+                    writes.append(op)
+                    robot.seq = 255 if op == 0 else 6
+                    return robot.seq
+
+                def status():
+                    if not writes:
+                        return (5, 2, 0, 0, 0)
+                    if writes.count(0) > dropped:
+                        return (255, 2, 0, 2092, 2092)
+                    return (6, 1, 0, 2092, 2092)
+
+                robot.send = send
+                robot.status = status
+                robot.message = type("Msg", (), {"write": staticmethod(lambda addr, data: data)})
+                robot.bus = type("Bus", (), {"i2c_rdwr": staticmethod(lambda packet: None)})
+                runner.robot = robot
+                runner.yaw.feedback_rate = lambda: 50
+                view.frames.append((sim.now, Observation("target_absent")))
+                blocked = ((0.0, 0.05, 0.328), -0.037)
+                with patch("robot.time.monotonic", side_effect=lambda: sim.now), \
+                     patch("robot.time.sleep", side_effect=lambda t: setattr(sim, "now", sim.now+t)), \
+                     patch.object(runner, "turn_by", return_value=-45), \
+                     patch.object(runner, "search_360", return_value=(0.036, 0, 0.45)) as search:
+                    if dropped == 1:
+                        runner._execute_detour(blocked, lambda _: None)
+                        search.assert_called_once()
+                        self.assertEqual(1, search.call_args.kwargs["scan_dir"])
+                        self.assertAlmostEqual(0.32, math.hypot(*runner.detour_waypoint), delta=0.01)
+                        self.assertIn("STOP confirmed", view.detail)
+                        self.assertEqual([3, 0, 0], writes)
+                    else:
+                        with self.assertRaisesRegex(DemoError, "acknowledged STOP"):
+                            runner._execute_detour(blocked, lambda _: None)
+                        self.assertIsNone(runner.detour_waypoint)
+                        search.assert_not_called()
+                        self.assertEqual([3, 0, 0, 0, 0], writes)
+
+    def test_detour_loses_confirmation_at_29_degrees_then_finishes_pickup(self):
+        runner, sim, view, run = self._make_harness(
+            (0.80, 0.0), obstacle_world_xy=(0.33, 0.02),
+            vp_overrides={"obstacle_detour_trim_cm": 22.0},
+        )
+        real_scan = runner.smooth_scan
+        scans = []
+
+        def scan(check_pose, *, scan_dir, limit_deg, skip_deg):
+            scans.append((scan_dir, limit_deg, skip_deg))
+            if len(scans) == 1:
+                sim.yaw_deg += 29.3
+                return True
+            return real_scan(check_pose, scan_dir, limit_deg=limit_deg, skip_deg=skip_deg)
+
+        with patch.object(runner, "smooth_scan", side_effect=scan):
+            run()
+        self.assertEqual([(1, 365.0, 0.0), (1, 335.7, 8.0)], scans)
+        self.assertEqual("Complete", view.stage)
+        self.assertEqual(2, sum(e["stage"] == "Returning" for e in view.events))
+
+    def test_startup_lost_after_turn_or_refinement_resumes_search(self):
+        for first, second in (((0.18, 0, 0.6), None), ((0.15, 0, 0.6), (0.2, 0, 0.6))):
+            runner, sim, view, _ = self._make_harness((0.6, 0))
+            view.frames.append((time.monotonic(), Observation("target_absent")))
+            centered = (0.036, 0.0, 0.6)
+            frames = [first, second] + ([None] if second else []) + [centered]
+            with patch.object(runner, "acquire_target", side_effect=frames) as acquire, \
+                 patch.object(runner, "turn_by"), patch.object(runner, "smooth_scan", return_value=True) as scan:
+                self.assertEqual(centered, runner.search_360(lambda _sample: None))
+            self.assertEqual(len(frames), acquire.call_count)
+            scan.assert_called_once()
+            self.assertEqual(-1, scan.call_args.kwargs["scan_dir"])
+
+    def test_already_centered_stationary_lock_is_used_without_second_vote_window(self):
+        runner, _, view, _ = self._make_harness((0.72, 0))
+        centered = (0.04, -0.10, 0.72)
+        view.frames.append((time.monotonic(), Observation("target", centered)))
+        with patch.object(runner, "acquire_target", return_value=centered) as acquire, \
+             patch.object(runner, "smooth_scan") as scan:
+            self.assertEqual(centered, runner.search_360(lambda _s: None))
+        acquire.assert_called_once()
+        scan.assert_not_called()
+
+    def test_late_four_votes_past_center_stop_and_preserve_bearing(self):
+        runner, sim, view, _ = self._make_harness((0.72, 0))
+        def steer(control, guard):
+            for i in range(6):
+                sim.now += 1 / 15
+                sim.yaw_deg = -i * 3.0
+                angle = math.radians(9 - sim.yaw_deg)
+                xyz = (0.036 - 0.72 * math.sin(angle), -0.10, 0.72 * math.cos(angle))
+                view.frames.append((sim.now, Observation("target", xyz)))
+                guard()
+                if control(i / 15, (0, 0)) is None:
+                    return
+            self.fail("A confirmed cup past center was ignored")
+
+        runner.robot.steer = steer
+        with patch("vision_pickup.time.monotonic", side_effect=lambda: sim.now):
+            self.assertTrue(runner.smooth_scan(lambda _s: None))
+        self.assertAlmostEqual(9.0, runner.scan_reference[0])
+        self.assertAlmostEqual(0.72, runner.scan_reference[2])
+
+    def test_last_eleven_degrees_get_fresh_stationary_check(self):
+        runner, sim, view, _ = self._make_harness((0.72, 0))
+        view.frames.append((time.monotonic(), Observation("target_absent")))
+        scans = []
+        def scan(check_pose, *, scan_dir, limit_deg, skip_deg):
+            scans.append((limit_deg, skip_deg))
+            sim.yaw_deg -= 354 if len(scans) == 1 else 11
+            return len(scans) == 1
+
+        centered = (0.041, -0.10, 0.72)
+        with patch.object(runner, "smooth_scan", side_effect=scan), \
+             patch.object(runner, "acquire_target", side_effect=[None, None, centered]):
+            self.assertEqual(centered, runner.search_360(lambda _s: None))
+        self.assertEqual([(365, 0), (11, 0)], scans)
+        self.assertEqual("Target_locked", view.stage)
+
+    def test_reconfirm_requires_two_fresh_frames_matching_previous_cup(self):
+        centered = (0.036, -0.10, 0.72)
+        for candidate in (centered, (0.24, -0.10, 0.72), (0.036, -0.10, 0.39), None):
+            runner, sim, view, _ = self._make_harness((0.72, 0))
+            for i, xyz in enumerate((centered, None, candidate)):
+                obs = Observation("target", xyz) if xyz else Observation("target_absent")
+                view.frames.append((sim.now - (2-i)/15, obs))
+            view.ready.wait = lambda timeout: setattr(sim, "now", sim.now + timeout)
+            with patch("vision_pickup.time.monotonic", side_effect=lambda: sim.now):
+                result = runner.acquire_target(sim.now-0.2, timeout=0.1,
+                                               reference=runner.target_reference(centered))
+            self.assertEqual(centered if candidate == centered else None, result)
+
+    def test_four_votes_for_different_object_cannot_replace_confirmed_cup(self):
+        runner, sim, view, _ = self._make_harness((0.72, 0))
+        ref = runner.target_reference((0.036, -0.10, 0.72))
+        for i in range(5):
+            view.frames.append((sim.now - (4-i)/15, Observation("target", (0.24, -0.10, 0.72))))
+        view.ready.wait = lambda timeout: setattr(sim, "now", sim.now + timeout)
+        with patch("vision_pickup.time.monotonic", side_effect=lambda: sim.now):
+            self.assertIsNone(runner.acquire_target(sim.now-0.3, timeout=0.1, reference=ref))
+
+    def test_failed_confirmations_are_bounded_and_camera_errors_still_abort(self):
+        runner, sim, view, _ = self._make_harness((0.6, 0))
+        view.frames.append((time.monotonic(), Observation("target_clipped")))
+        with patch.object(runner, "acquire_target", return_value=None), \
+             patch.object(runner, "smooth_scan", return_value=True) as scan:
+            with self.assertRaisesRegex(DemoError, "No stable"):
+                runner.search_360(lambda _sample: None)
+            self.assertEqual(4, scan.call_count)
+        with patch.object(runner, "acquire_target", side_effect=DemoError("camera disconnected")), \
+             patch.object(runner, "smooth_scan") as scan:
+            with self.assertRaisesRegex(DemoError, "camera disconnected"):
+                runner.search_360(lambda _sample: None)
+            scan.assert_not_called()
 
     def test_blocking_obstacle_triggers_45deg_sqrt2_detour_and_two_segment_return(self):
         # Cup straight ahead at (0.75, 0.0), obstacle blocking slightly right at trigger zone (0.33, -0.02).
@@ -679,6 +875,82 @@ class VisionPickupTest(unittest.TestCase):
         self.assertAlmostEqual(0.48, runner.detour_waypoint[0], delta=0.06)
         self.assertGreater(runner.detour_waypoint[1], 0.24)
         self.assertLess(math.hypot(runner.x_m, runner.y_m), 0.02)
+
+    def test_scan_one_continuous_lap_at_different_battery_speeds(self):
+        for direction, gain in ((-1, 0.4), (1, 0.8), (-1, 1.1), (-1, 1.2)):
+            with self.subTest(direction=direction, gain=gain):
+                runner, sim, view, _ = self._make_harness((0.5, 0.0))
+                outputs = []
+                sim.yaw_deg = 85.0
+                def steer(control, guard):
+                    for tick in range(575):  # Host hard deadline at 11.5 s.
+                        sim.now += 0.02
+                        view.frames.append((sim.now, Observation("target_absent")))
+                        guard()
+                        out = control(tick * 0.02, (-direction*tick*6, direction*tick*6))
+                        if out is None:
+                            return
+                        left, right = out
+                        self.assertEqual(-left, right)
+                        self.assertGreater(direction * right, 0)
+                        self.assertLessEqual(abs(right), 100)
+                        if outputs:
+                            self.assertLessEqual(abs(outputs[-1] - right), 3)
+                        outputs.append(right)
+                        sim.yaw_deg += right * gain * 0.02
+                    self.fail("Exceeded host steering deadline")
+
+                with patch.object(runner.robot, "steer", side_effect=steer) as motor, \
+                     patch("vision_pickup.time.monotonic", side_effect=lambda: sim.now):
+                    self.assertFalse(runner.smooth_scan(lambda _s: None, scan_dir=direction))
+                motor.assert_called_once()
+                self.assertTrue(365 <= direction * (sim.yaw_deg - 85) < 367)
+                self.assertLess(len(outputs)*0.02, 11.0)
+                if gain == 1.2:  # Measured fast battery: PWM 56 gave about 67 deg/s.
+                    self.assertGreater(len(outputs) * 0.02, 7.5)
+                    self.assertLess(len(outputs) * 0.02, 9.5)
+                    self.assertLess(abs(outputs[-1]), 56)
+
+    def test_confirmed_cup_survives_dropout_before_center_without_reversing(self):
+        runner, sim, view, _ = self._make_harness((0.5, 0.0))
+        def steer(control, guard):
+            # A real cup at -60 deg. Four good frames only, then a dropout
+            # while crossing center. Stopping still requires stationary recheck.
+            for tick in range(120):
+                sim.now += 1 / 15
+                sim.yaw_deg = -3.0 * tick
+                runner.yaw.velocity = -45.0
+                obs = Observation("target_absent")
+                if 11 <= tick <= 14:
+                    offset = math.radians(60.0 + sim.yaw_deg)
+                    obs = Observation("target", (0.036 + 0.5 * math.sin(offset), 0, 0.5 * math.cos(offset)))
+                view.frames.append((sim.now, obs))
+                guard()
+                result = control(tick / 15, (20*tick, -20*tick))
+                if result is None:
+                    self.assertEqual("target_absent", obs.code)
+                    return
+                self.assertGreater(result[0], 0)
+                self.assertLess(result[1], 0)
+            self.fail("Passed the confirmed bearing")
+
+        runner.robot.steer = steer
+        with patch("vision_pickup.time.monotonic", side_effect=lambda: sim.now):
+            self.assertTrue(runner.smooth_scan(lambda _: None))
+        self.assertTrue(-58 <= sim.yaw_deg <= -55)
+        self.assertIn("peak=4/5, valid=4/", view.detail)
+
+    def test_stalled_scan_stops_before_host_timeout_without_restart(self):
+        runner, sim, view, _ = self._make_harness((0.5, 0.0))
+        def steer(control, guard):
+            view.frames.append((time.monotonic(), Observation("target_absent")))
+            guard()
+            control(11.0, (0, 0))
+
+        with patch.object(runner.robot, "steer", side_effect=steer) as motor:
+            with self.assertRaisesRegex(DemoError, "scan too slow"):
+                runner.smooth_scan(lambda _s: None)
+            motor.assert_called_once()
 
     def test_wrist_restore_mismatch_in_non_strict_still_retreats(self):
         runner, sim, view, run = self._make_harness(
@@ -928,6 +1200,47 @@ class SimulatedPickup(Pickup):
 
 
 class ProtocolTest(unittest.TestCase):
+    def test_stop_retries_only_stop_and_keeps_feedback_live(self):
+        for dropped in (0, 1, 2, 3):
+            with self.subTest(dropped=dropped):
+                robot = Robot.__new__(Robot)
+                robot.seq = 15
+                now = [0.0]
+                checks, writes = [], []
+                def send(op):
+                    writes.append((op, now[0]))
+                    robot.seq = 255
+                    return 255
+
+                robot.send = send
+                robot.status = lambda: ((15, 1, 0, 2080, 2100) if len(writes) <= dropped
+                                        else (255, 2, 0, 2080, 2100))
+                with patch("robot.time.monotonic", side_effect=lambda: now[0]), \
+                     patch("robot.time.sleep", side_effect=lambda t: now.__setitem__(0, now[0]+t)):
+                    robot.stop(guard=lambda: checks.append(now[0]))
+                self.assertEqual([0] * (dropped + 1), [op for op, _ in writes])
+                self.assertLess(now[0], 0.15)
+                if dropped:
+                    self.assertTrue(checks)
+                    self.assertLessEqual(now[0] - checks[-1], 0.02)
+
+    def test_unconfirmed_stop_reset_or_fault_never_allows_new_motion(self):
+        for status in ((15, 1, 0, 0, 0), (0, 0, 0, 0, 0), (15, 3, 7, 0, 0),
+                       (255, 2, 7, 0, 0), (16, 1, 0, 0, 0)):
+            with self.subTest(status=status):
+                robot = Robot.__new__(Robot)
+                robot.seq = 15
+                robot.status = lambda: status
+                now = [0.0]
+                with patch.object(robot, "send", return_value=255) as send, \
+                     patch("robot.time.monotonic", side_effect=lambda: now[0]), \
+                     patch("robot.time.sleep", side_effect=lambda t: now.__setitem__(0, now[0]+t)):
+                    with self.assertRaisesRegex(DemoError, "STOP"):
+                        robot.stop(guard=lambda: None)
+                self.assertEqual(4 if status[:3] == (15, 1, 0) else 1, send.call_count)
+                self.assertTrue(all(call.args == (0,) for call in send.call_args_list))
+                self.assertLess(now[0], 0.37)
+
     def test_external_stop_is_not_a_motion_acknowledgement(self):
         robot = Robot.__new__(Robot)
         robot.seq = 67

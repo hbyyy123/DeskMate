@@ -32,7 +32,7 @@ DEFAULT_VISION_PICKUP = {
     "final_pwm": 80,
     "approach_step_cm": 10.0,
     "fast_step_cm": 20.0,
-    "search_pwm": 50,
+    "search_pwm": 56,
     "search_direction": -1,
     "max_outbound_cm": 120.0,
     "return_tolerance_cm": 3.0,
@@ -117,6 +117,29 @@ def wait_fresh_camera(view, *, max_age=0.35, timeout=18.0):
     raise DemoError("Camera is not producing fresh synchronized frames")
 
 
+class TargetWindow:
+    """Four matching observations in the last five camera frames, including the newest."""
+
+    def __init__(self, tolerances):
+        self.tolerances = tolerances
+        self.frames = deque(maxlen=5)
+        self.support = 0
+
+    def add(self, stamp, point):
+        if self.frames and stamp <= self.frames[-1][0]:
+            return []
+        self.frames.append((stamp, point))
+        self.support = 0
+        if point is None:
+            return []
+        matches = [(t, p) for t, p in self.frames if stamp - t <= 0.40 and p is not None
+                   and all(abs(a - b) <= tol for a, b, tol in zip(point, p, self.tolerances))]
+        self.support = len(matches)
+        if self.support < 4 or stamp - matches[0][0] < 0.15:
+            return []
+        return [p for _, p in matches]
+
+
 class VisionPickup:
     def __init__(self, robot, nano, config, vp_cfg, view, yaw, feedback_guard):
         self.robot = robot
@@ -131,6 +154,7 @@ class VisionPickup:
         self.x_m = 0.0
         self.y_m = 0.0
         self.detour_waypoint = None
+        self.scan_reference = None
         self.hold_range = None
         self.drift_started = None
 
@@ -161,43 +185,51 @@ class VisionPickup:
     def stage(self, label, detail):
         self.view.report(label, detail)
 
-    def acquire_target(self, after, *, count=5, timeout=1.4, allow_absent=False):
+    def target_reference(self, xyz):
+        """Express the cup in the gyro frame so a turn does not invalidate its track."""
+        x, y, z = xyz
+        dx = x - self.vp["handoff_cam_x_m"]
+        return self.yaw.angle - math.degrees(math.atan2(dx, z)), y, math.hypot(dx, z)
+
+    def acquire_target(self, after, *, timeout, reference=None):
         deadline = time.monotonic() + timeout
-        last_stamp = after
-        stable = deque(maxlen=count)
-        reason = "target_absent"
-        misses = 0
+        window = TargetWindow((0.03, 0.03, 0.03))
+        recent = deque(maxlen=3)
+        peak = 0
+        reason = "no new frames"
         while time.monotonic() < deadline:
             self.vision_guard()
             with self.view.ready:
-                frames = [frame for frame in self.view.frames if frame[0] > last_stamp]
+                frames = [frame for frame in self.view.frames if frame[0] > after]
                 if not frames:
                     self.view.ready.wait(timeout=0.04)
                     continue
             for stamp, obs in frames:
-                last_stamp = stamp
-                if time.monotonic() - stamp > 0.40:
-                    stable.clear()
-                    reason = "stale_frame"
+                after = stamp
+                point = obs.xyz if obs.code == "target" and time.monotonic() - stamp <= 0.40 else None
+                reason = obs.code
+                if reference is None:
+                    matches = window.add(stamp, point)
+                    if matches:
+                        return tuple(float(v) for v in np.median(matches, axis=0))
                     continue
-                if obs.xyz is None:
-                    reason = obs.code
-                    misses += 1
-                    if misses >= 2:
-                        stable.clear()
-                    continue
-                misses = 0
-                stable.append(obs.xyz)
-                if len(stable) == count:
-                    pts = np.asarray(stable, dtype=float)
-                    if np.max(np.ptp(pts, axis=0)) <= 0.03:
-                        return tuple(float(v) for v in np.median(pts, axis=0))
-                    reason = "unstable_target"
-                elif reason == "target_absent":
-                    reason = "insufficient_frames"
-        if allow_absent:
-            return None
-        raise DemoError(f"Target lost or unreliable: {reason}")
+                # A 4/5 track already exists. Reconfirm it with two distinct
+                # stationary frames, never by driving on the old sighting.
+                if point is not None:
+                    current = self.target_reference(point)
+                    if any(abs(a - b) > tol for a, b, tol in zip(current, reference, (12.0, 0.05, 0.08))):
+                        point = None
+                        reason = "different bearing or range"
+                recent.append((stamp, point))
+                peak = max(peak, sum(p is not None for _, p in recent))
+                if point is not None:
+                    for t, prior in list(recent)[:-1]:
+                        if (prior is not None and 0.04 <= stamp - t <= 0.22
+                                and all(abs(a-b) <= 0.03 for a, b in zip(point, prior))):
+                            return tuple((a+b) / 2 for a, b in zip(point, prior))
+        if reference is not None:
+            self.stage("Confirming", f"Cup not confirmed after turn, peak={peak}/3, last={reason}")
+        return None
 
     def turn_by(self, delta_deg, guard):
         if abs(delta_deg) < 1.5:
@@ -288,10 +320,12 @@ class VisionPickup:
                    f"Obstacle at X={obs_grip_x*100:+.1f} cm, Z={obs_z*100:.1f} cm; turning {side} {abs(turn_deg):.0f} deg")
         detour_heading = self.turn_by(turn_deg, self.vision_guard)
         self.stage("Detour_drive", f"Driving {leg_cm:.1f} cm past obstacle")
-        self.drive_cm(leg_cm, detour_heading, self.guard, check_pose=check_pose, brake_s=0.10)
+        counts = self.drive_cm(leg_cm, detour_heading, self.guard, check_pose=check_pose, brake_s=0.10)
         self.detour_waypoint = (self.x_m, self.y_m)
         opposite_dir = 1 if turn_deg < 0 else -1
-        self.stage("Reacquiring", "Scanning opposite direction to re-lock target")
+        scan_side = "LEFT" if opposite_dir > 0 else "RIGHT"
+        self.stage("Reacquiring", f"Scanning {scan_side} after {side} detour, STOP confirmed, "
+                   f"wheel counts {counts}")
         return self.search_360(check_pose, scan_dir=opposite_dir)
 
     def _drive_to_point(self, target_x_m, target_y_m, label):
@@ -312,91 +346,151 @@ class VisionPickup:
                       fast_pwm=return_fast, brake_s=0.10)
         return return_heading
 
-    def smooth_scan(self, check_pose, scan_dir=None):
-        """Continuously rotate up to 360 deg and settle cleanly once target is centered."""
-        start_yaw = self.yaw.angle
-        scan_dir = int(self.vp["search_direction"] if scan_dir is None else scan_dir)
-        scan_pwm = int(self.vp["search_pwm"])
+    def smooth_scan(self, check_pose, scan_dir=None, *, limit_deg=365.0, skip_deg=0.0):
+        """One uninterrupted, one-direction sweep, ending on a confirmed cup or a full lap."""
+        direction = int(self.vp["search_direction"] if scan_dir is None else scan_dir)
+        power = int(self.vp["search_pwm"])
         handoff_x = self.vp["handoff_cam_x_m"]
-        saw_target = False
-        target_yaw = start_yaw
-        stable_since = None
-        last_seen_at = -1.0
+        max_counts = encoder_counts(100, self.diameter)
+        self.yaw.reset_update_timing()
+        start_yaw = self.yaw.angle
+        last_time = last_progress = 0.0
+        # Gyro bearing (degrees), vertical coordinate and radial distance (meters).
+        window = TargetWindow((7.0, 0.05, 0.08))
+        self.scan_reference = None
+        votes = peak = seen = frames = 0
+        last_stamp = slow_until = -1.0
+        stop_at = None
+
+        def scan_guard():
+            check_pose(self.vision_guard())
 
         def steer(elapsed, counts):
-            nonlocal saw_target, target_yaw, stable_since, last_seen_at
+            nonlocal power, last_time, last_progress, votes, peak, seen, frames
+            nonlocal last_stamp, slow_until, stop_at
             self.yaw.check_update_timing()
-            check_pose(self.feedback_guard())
-            if not saw_target and abs(self.yaw.angle - start_yaw) >= 365.0:
+            progress = direction * (self.yaw.angle - start_yaw)
+            if max(map(abs, counts)) > max_counts or progress < -5.0:
+                raise DemoError(f"360-degree scan outside travel limit: {progress:.1f} deg, {counts}")
+            if progress >= limit_deg:
                 return None
-            if elapsed >= 22.0 or max(map(abs, counts)) > encoder_counts(100, self.diameter):
-                raise DemoError("360-degree scan exceeded travel or time limit")
-            latest = self._latest_target_obs(0.18)
-            obs = latest[1] if latest is not None else None
-            if obs is not None:
-                last_seen_at = elapsed
-            if not saw_target:
-                if obs is not None:
-                    err_deg = -math.degrees(math.atan2(obs.xyz[0] - handoff_x, max(obs.xyz[2], 0.05)))
-                    target_yaw = self.yaw.angle + err_deg
-                    saw_target = True
-                else:
-                    return -scan_pwm * scan_dir, scan_pwm * scan_dir
-            elif elapsed - last_seen_at > 0.75:
-                saw_target = False
-                stable_since = None
-                return -scan_pwm * scan_dir, scan_pwm * scan_dir
-            if obs is not None and abs(self.yaw.velocity) < 55:
-                err_deg = -math.degrees(math.atan2(obs.xyz[0] - handoff_x, max(obs.xyz[2], 0.05)))
-                target_yaw = self.yaw.angle + err_deg
-            else:
-                err_deg = target_yaw - self.yaw.angle
-            if abs(err_deg) <= 3.0:
-                if abs(self.yaw.velocity) > 8 or obs is None:
-                    stable_since = None
-                elif stable_since is None:
-                    stable_since = elapsed
-                elif elapsed - stable_since >= 0.15:
-                    return None
-                return 0, 0
-            stable_since = None
-            power = clamp(round(1.5 * abs(err_deg)), 45, 75)
-            direction = 1 if err_deg > 0 else -1
+            if elapsed >= 11.0:
+                raise DemoError(f"360-degree scan too slow: {progress:.1f} deg in {elapsed:.2f} s, PWM {power}")
+
+            # Reaching four votes and passing the center need not occur on
+            # the same frame. Carry the confirmed bearing across brief dropouts.
+            if stop_at is not None and progress >= stop_at:
+                return None
+            if progress >= skip_deg:
+                with self.view.ready:
+                    stamp, obs = self.view.frames[-1]
+                if stamp > last_stamp and stamp >= started:
+                    last_stamp = stamp
+                    frames += 1
+                    point = None
+                    age = max(0.0, time.monotonic() - stamp)
+                    if age <= 0.18 and obs.code == "target" and obs.xyz is not None:
+                        seen += 1
+                        x, y, z = obs.xyz
+                        ahead = -direction * math.degrees(math.atan2(x - handoff_x, max(z, 0.05)))
+                        # The robot kept rotating while the frame was processed.
+                        bearing = progress - direction * self.yaw.velocity * age + ahead
+                        point = (bearing, y, math.hypot(x - handoff_x, z))
+                    matches = window.add(stamp, point)
+                    peak = max(peak, window.support)
+                    if window.support >= 2:
+                        slow_until = elapsed + 0.30
+                    if matches and stop_at is None:
+                        # A late 4/5 match can already be past the center.
+                        # Stop and verify it instead of discarding the track.
+                        target, height, radius = map(float, np.median(matches, axis=0))
+                        self.scan_reference = (start_yaw + direction * target, height, radius)
+                        votes = len(matches)
+                        stop_at = target - 5.0
+                        if progress >= stop_at:
+                            return None
+
+            # Trim at 10 Hz. The old PWM floor of 56 still produced 68 deg/s
+            # on a fresh battery. Increase power again if traction is poor.
+            dt = elapsed - last_time
+            if dt >= 0.10:
+                speed = (progress - last_progress) / dt
+                desired = 32.0 if elapsed < slow_until or stop_at is not None else 42.0
+                # Keep enough time for a full lap even with repeated glimpses.
+                required = (limit_deg - progress) / max(10.0 - elapsed, 0.1)
+                desired = max(desired, min(50.0, required))
+                step = clamp(round((desired - speed) / 5.0), -3, 3)
+                power = clamp(power + step, 36, 100)
+                last_time, last_progress = elapsed, progress
             return -power * direction, power * direction
 
-        self.yaw.reset_update_timing()
-        self.robot.steer(steer, self.vision_guard)
-        return saw_target
+        started = time.monotonic()
+        self.robot.steer(steer, scan_guard)
+        self.stage("Scan_end", f"{self.yaw.angle - start_yaw:+.1f} deg in "
+                   f"{time.monotonic() - started:.2f} s, PWM {power}, locked={bool(votes)}, "
+                   f"votes={votes}/5, peak={peak}/5, valid={seen}/{frames} frames")
+        return bool(votes)
 
     def search_360(self, check_pose, scan_dir=None):
-        self.stage("Searching", "Smoothly scanning up to 360 degrees for unique target")
+        direction = int(self.vp["search_direction"] if scan_dir is None else scan_dir)
+        side = "LEFT" if direction > 0 else "RIGHT"
+        self.stage("Searching", f"Searching {side} for the cup")
         check_pose(self.vision_guard())
-        xyz = self.acquire_target(time.monotonic(), count=2, timeout=0.55, allow_absent=True)
-        if xyz is not None:
-            cam_x, _, cam_z = xyz
-            center_delta = -math.degrees(
-                math.atan2(cam_x - self.vp["handoff_cam_x_m"], max(cam_z, 0.05))
-            )
-            if abs(center_delta) > 3.0:
-                side = "LEFT" if center_delta > 0 else "RIGHT"
-                self.stage("Centering", f"Turning {side} {abs(center_delta):.1f} deg to center target")
-                self.turn_by(center_delta, self.vision_guard)
-        else:
-            if not self.smooth_scan(check_pose, scan_dir=scan_dir):
-                raise DemoError("No target found during 360-degree scan")
-        confirmed = self.acquire_target(time.monotonic(), count=3, timeout=0.9)
-        if abs(confirmed[0] - self.vp["handoff_cam_x_m"]) > self.vp["center_tolerance_m"]:
-            refine = -math.degrees(
-                math.atan2(confirmed[0] - self.vp["handoff_cam_x_m"], max(confirmed[2], 0.05))
-            )
-            side = "LEFT" if refine > 0 else "RIGHT"
-            self.stage("Centering", f"Refining {side} {abs(refine):.1f} deg")
-            self.turn_by(refine, self.vision_guard)
-            confirmed = self.acquire_target(time.monotonic(), count=3, timeout=0.9)
-        self.stage("Target_locked",
-                   f"Unique target centered at Z={confirmed[2]*100:.1f} cm, "
-                   f"offset={confirmed[0]*100:+.1f} cm")
-        return confirmed
+        # After a detour, start the prescribed sweep immediately. Only an
+        # initial Button A search may turn straight to a stationary sighting.
+        xyz = None
+        if scan_dir is None:
+            xyz = self.acquire_target(time.monotonic() - 0.15, timeout=0.55)
+        remaining = 365.0
+        handoff_x = self.vp["handoff_cam_x_m"]
+        tolerance = self.vp["center_tolerance_m"]
+
+        def center(point):
+            reference = self.target_reference(point)
+            delta = reference[0] - self.yaw.angle
+            if abs(delta) <= 3.0 and abs(point[0] - handoff_x) <= tolerance:
+                return point
+            turn_side = "LEFT" if delta > 0 else "RIGHT"
+            self.stage("Centering", f"Turning {turn_side} {abs(delta):.1f} deg to center target")
+            self.turn_by(delta, self.vision_guard)
+            return self.acquire_target(time.monotonic(), timeout=0.9, reference=reference)
+
+        # Only a full miss ends the sweep. At the edge of a lap there may
+        # be too few moving frames for four votes, so check again at rest.
+        saw_cup = xyz is not None
+        for attempt in range(4):
+            if xyz is not None:
+                confirmed = center(xyz)
+                xyz = None
+            else:
+                before = self.yaw.angle
+                skip = 8.0 if attempt and remaining > 25.0 else 0.0
+                locked = self.smooth_scan(check_pose, scan_dir=direction,
+                                          limit_deg=remaining, skip_deg=skip)
+                remaining = max(0.0, remaining - direction * (self.yaw.angle - before)) if locked else 0.0
+                saw_cup |= locked
+                if not locked:
+                    self.stage("Confirming", "Checking fresh frames at the end of the sweep")
+                confirmed = self.acquire_target(time.monotonic(), timeout=0.9,
+                                                reference=self.scan_reference if locked else None)
+
+            if confirmed is not None and abs(confirmed[0] - handoff_x) > tolerance:
+                saw_cup = True
+                confirmed = center(confirmed)
+            if confirmed is not None and abs(confirmed[0] - handoff_x) <= tolerance:
+                self.stage("Target_locked",
+                           f"Unique target centered at Z={confirmed[2]*100:.1f} cm, "
+                           f"offset={confirmed[0]*100:+.1f} cm")
+                return confirmed
+            check_pose(self.vision_guard())
+            if remaining < 1.0:
+                break
+            if attempt < 3:
+                self.stage("Reacquiring", f"Lost visual confirmation, continuing {side}, "
+                           f"{remaining:.0f} deg left")
+        if saw_cup:
+            raise DemoError("No stable centered target after detection during 360-degree scan")
+        raise DemoError("No target confirmed during 360-degree scan")
 
     def continuous_approach(self, xyz, check_pose, check_obstacle=False):
         """Drive at 50 Hz with gyro hold, check below check_z_m, then blind slow grasp finish."""
@@ -437,6 +531,7 @@ class VisionPickup:
         tail_started = False
         detour_blocked = None
         last_cup_z = cam_z
+        last_cup_progress = 0.0
 
         def drive_guard():
             sample = self.feedback_guard()
@@ -447,7 +542,7 @@ class VisionPickup:
         def on_tick(elapsed, counts, cur_goal, cur_heading):
             nonlocal prev_counts, prev_yaw, last_stamp, last_trim_at
             nonlocal handoff_done, need_stop_turn_deg, remaining_after_turn_cm
-            nonlocal detour_blocked, last_cup_z
+            nonlocal detour_blocked, last_cup_z, last_cup_progress
             ds_m = (((counts[0] - prev_counts[0]) + (counts[1] - prev_counts[1])) / 2) / self.counts_per_m
             yaw_mid = math.radians((prev_yaw + self.yaw.angle) / 2)
             self.x_m += ds_m * math.cos(yaw_mid)
@@ -463,8 +558,17 @@ class VisionPickup:
             new_goal, new_heading = cur_goal, cur_heading
             if latest is not None and latest[0] > last_stamp:
                 last_stamp, obs = latest
-                obs_x, _, obs_z = obs.xyz
-                last_cup_z = obs_z
+                obs_x, obs_y, obs_z = obs.xyz
+                # A newly visible green object must agree with the locked cup
+                # and encoder travel before it can steer or end the approach.
+                expected_z = last_cup_z - (progress - last_cup_progress) / self.counts_per_m
+                if (abs(obs_z - expected_z) > 0.09 or abs(obs_x - handoff_x) > 0.10
+                        or abs(obs_y - xyz[1]) > 0.12):
+                    latest = None
+            else:
+                latest = None
+            if latest is not None:
+                last_cup_z, last_cup_progress = obs_z, progress
                 obs_rem_cm = max(0.0, (obs_z - handoff_z) * 100.0)
                 obs_err = obs_x - handoff_x
                 turn_deg = -math.degrees(math.atan2(obs_err, max(obs_z, 0.12)))
@@ -497,7 +601,7 @@ class VisionPickup:
                     last_trim_at = elapsed
             elif check_obstacle:
                 est_cup_z = max(handoff_z, handoff_z + max(0.0, cur_goal - progress) / self.counts_per_m)
-                blocked = self._blocking_obstacle(max(est_cup_z, last_cup_z - progress / self.counts_per_m), recent_n=1)
+                blocked = self._blocking_obstacle(max(est_cup_z, last_cup_z - (progress - last_cup_progress) / self.counts_per_m), recent_n=1)
                 if blocked is not None:
                     detour_blocked = blocked
                     return round(progress), self.yaw.angle

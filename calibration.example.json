@@ -73,7 +73,7 @@
     "single_target": true
   },
   "vision_pickup": {
-    "search_pwm": 50,
+    "search_pwm": 56,
     "final_approach_s": 0.5,
     "obstacle_center_x_m": 0.025,
     "obstacle_lateral_margin_m": 0.145,

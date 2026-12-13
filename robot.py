@@ -145,16 +145,34 @@ class Robot:
             time.sleep(poll_interval)
         raise DemoError("No completion message from Romi")
 
-    def stop(self):
-        # Send STOP first. The firmware watchdog covers a disconnected bus.
+    def stop(self, *, guard=None):
+        """Confirm STOP, retrying only this idempotent command on a stale reply."""
+        previous = self.seq
         seq = self.send(0)
-        deadline = time.monotonic() + 0.35
-        while time.monotonic() < deadline:
-            ack, state, *_ = self.status()
-            if ack == seq and state == 2:
+        start = time.monotonic()
+        retries = 0
+        retry_at = (0.02, 0.05, 0.09)
+        last = None
+        while time.monotonic() - start < 0.35:
+            last = self.status()
+            ack, state, error, *_ = last
+            if (ack, state, error) == (seq, 2, 0):
+                if retries:
+                    print(f"STOP confirmed after {retries} retries in "
+                          f"{time.monotonic() - start:.3f} s (previous seq {previous})", flush=True)
                 return
-            time.sleep(0.02)
-        raise DemoError("Could not confirm that Romi acknowledged STOP")
+            # During automatic steering a reset, a different command, or a
+            # firmware fault invalidates the route. Never erase it by retrying.
+            if guard is not None and (ack not in (previous, seq) or state != 1 or error):
+                raise DemoError(f"Steering interrupted during STOP (previous seq {previous}, status {last})")
+            if retries < len(retry_at) and time.monotonic() - start >= retry_at[retries]:
+                self.send(0)
+                retries += 1
+            if guard is not None:
+                guard()  # Keep gyro, arm and power monitoring alive while awaiting the ACK.
+            time.sleep(0.01)
+        raise DemoError(f"Could not confirm that Romi acknowledged STOP "
+                        f"(previous seq {previous}, {retries} retries, last status {last})")
 
     def axis(self, name, pulse, guard=None):
         index = AXES[name]
@@ -222,7 +240,7 @@ class Robot:
             counts = (left, right)
             power = control(now - started, counts)
             if power is None:
-                self.stop()
+                self.stop(guard=guard)
                 return counts
             packet = COMMAND.pack(seq, 4, *power, 0)
             message = self.message.write(ADDRESS, packet)
