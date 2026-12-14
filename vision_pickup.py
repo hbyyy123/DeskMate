@@ -6,7 +6,7 @@ import json
 import math
 import signal
 import time
-from collections import deque
+from collections import Counter, deque
 from pathlib import Path
 
 import numpy as np
@@ -19,7 +19,7 @@ from robot import (
 )
 from timed_pickup import (
     calibrated_yaw, check_start_power, clamp, close_gently, count_drive, ease_grip,
-    pose_sample, restore_axis_adc, timed_drive, turn_to, wait_for_button,
+    pose_sample, record_button, restore_axis_adc, timed_drive, turn_to, wait_for_button,
 )
 
 DEFAULT_VISION_PICKUP = {
@@ -138,6 +138,25 @@ class TargetWindow:
         if self.support < 4 or stamp - matches[0][0] < 0.15:
             return []
         return [p for _, p in matches]
+
+
+def open_jaw(robot, nano, config, guard, view, *, stage):
+    """Use the same settling rule under active PWM at startup and drop-off."""
+    pulse = config["gripper_open_us"]
+    readings = []
+    try:
+        robot.axis("gripper", pulse, guard)
+        # Each sample is already a median of three Nano readings. Allow time
+        # for travel before comparing, even when the jaw starts wide open.
+        for settle in (0.25, 0.03, 0.03, 0.03):
+            readings.append(nano.jaw_sample(settle, guard))
+            if len(readings) >= 2 and abs(readings[-1] - readings[-2]) <= 3:
+                view.report(stage, f"{pulse} us, stable jaw ADC {readings}")
+                return
+        raise DemoError(f"Jaw still moving at {pulse} us, ADC {readings}")
+    finally:
+        if robot.signature == RELEASE_SIGNATURE:
+            robot.axis("gripper", 0)
 
 
 class VisionPickup:
@@ -359,6 +378,7 @@ class VisionPickup:
         window = TargetWindow((7.0, 0.05, 0.08))
         self.scan_reference = None
         votes = peak = seen = frames = 0
+        rejected = Counter()
         last_stamp = slow_until = -1.0
         stop_at = None
 
@@ -396,6 +416,8 @@ class VisionPickup:
                         # The robot kept rotating while the frame was processed.
                         bearing = progress - direction * self.yaw.velocity * age + ahead
                         point = (bearing, y, math.hypot(x - handoff_x, z))
+                    else:
+                        rejected["stale" if age > 0.18 else obs.code] += 1
                     matches = window.add(stamp, point)
                     peak = max(peak, window.support)
                     if window.support >= 2:
@@ -428,7 +450,8 @@ class VisionPickup:
         self.robot.steer(steer, scan_guard)
         self.stage("Scan_end", f"{self.yaw.angle - start_yaw:+.1f} deg in "
                    f"{time.monotonic() - started:.2f} s, PWM {power}, locked={bool(votes)}, "
-                   f"votes={votes}/5, peak={peak}/5, valid={seen}/{frames} frames")
+                   f"votes={votes}/5, peak={peak}/5, valid={seen}/{frames} frames, "
+                   f"rejected={dict(rejected)}")
         return bool(votes)
 
     def search_360(self, check_pose, scan_dir=None):
@@ -644,25 +667,7 @@ class VisionPickup:
             self.stage("Final_approach", f"Slow blind gyro advance {final_s:.1f} s at PWM {final_pwm}")
         return self.yaw.angle, None
 
-    def open_jaw(self, stage):
-        """Drive to the calibrated full-open stop, then unload the D8 servo."""
-        pulse = self.config["gripper_open_us"]
-        expected = self.config["gripper_open_adc"]
-        self.robot.axis("gripper", pulse, self.guard)
-        try:
-            # The Romi acknowledgement confirms the pulse, not mechanical arrival.
-            # Allow extra travel time when starting closed on battery power.
-            for settle, tolerance in ((0.25, 15), (0.15, 15), (0.15, 20)):
-                opened = self.nano.jaw_sample(settle, self.guard)
-                if abs(opened - expected) <= tolerance:
-                    self.stage(stage, f"{pulse} us, jaw ADC {opened}")
-                    return
-            raise DemoError(f"Jaw did not reach full open at {pulse} us: {opened} ADC, expected {expected} +/-20")
-        finally:
-            if self.robot.signature == RELEASE_SIGNATURE:
-                self.robot.axis("gripper", 0, self.guard)
-
-    def run(self):
+    def run_from_open(self):
         cfg = self.config
         open_us = cfg["gripper_open_us"]
         open_adc = cfg["gripper_open_adc"]
@@ -670,7 +675,6 @@ class VisionPickup:
 
         # Button A accepts the staged arm pose. Sample after releasing jaw PWM
         # so passive jaw positions do not look like a change during the sweep.
-        self.open_jaw("Startup_open")
         initial = pose_sample(self.guard)
         self.stage("Initial", f"pitch/lift/jaw ADC = {initial}")
 
@@ -762,7 +766,7 @@ class VisionPickup:
             start_pitch - 90, pitch_max, active_hold_guard
         )
         self.stage("Wrist_restored", f"{pulse} us, pitch ADC {actual}, initial {initial[0]}")
-        self.open_jaw("Jaw_open")
+        open_jaw(self.robot, self.nano, cfg, self.guard, self.view, stage="Jaw_open")
         reverse_limit = encoder_counts(30, self.diameter)
         timed_drive(self.robot, self.yaw, return_heading, 1, -reverse_limit,
                     int(self.vp["pwm"]), self.guard)
@@ -791,7 +795,7 @@ def run_vision_cycle(args, raw_config, vp_cfg, view, *, wait_enter=False):
         check_voltage(alarm)
         view.report("Preparing", "Button accepted, waiting for fresh arm feedback" if
                     getattr(args, "wait_button", False) else "Waiting for fresh arm feedback")
-        check_feedback(nano.refresh(5))
+        check_feedback(nano.wait_for_stream(5))
         if wait_enter:
             view.report("Ready", "Clear path around robot; press Enter to start 360 scan")
             input("Press Enter to start 360-degree visual pickup, Ctrl+C to abort: ")
@@ -800,10 +804,11 @@ def run_vision_cycle(args, raw_config, vp_cfg, view, *, wait_enter=False):
         def on_retry():
             view.report("Calibrating", "Motion detected, retrying gyro calibration. Keep robot still")
 
+        open_jaw(robot, nano, raw_config, feedback_guard, view, stage="Startup_open")
         view.report("Calibrating", "Keep robot still while the gyro is zeroed")
         with calibrated_yaw(bus, feedback_guard, on_retry=on_retry) as yaw:
             try:
-                VisionPickup(robot, nano, raw_config, vp_cfg, view, yaw, feedback_guard).run()
+                VisionPickup(robot, nano, raw_config, vp_cfg, view, yaw, feedback_guard).run_from_open()
             except (Exception, KeyboardInterrupt):
                 with contextlib.suppress(DemoError, OSError):
                     robot.stop()
@@ -828,12 +833,23 @@ def execute_vision_pickup(args, raw_config):
     with preview(view, vision, host=host, obstacle_vision=obstacle_vision), lock_path.open("a") as lock:
         wait_fresh_camera(view)
         if getattr(args, "wait_button", False):
+            boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
             def on_state(stage, detail):
                 if stage == "Start":
                     with view.ready:
                         view.pose = None
                         view.grip = None
                 view.report(stage, detail)
+                # Flush once after motion, never inside the steering loop.
+                if stage in ("Stopped", "Complete"):
+                    with view.ready:
+                        trace = []
+                        for event in reversed(view.events):
+                            trace.append(event)
+                            if event["stage"] == "Start":
+                                break
+                    record_button("TRACE", json.dumps(trace[::-1]), boot_id)
 
             def idle_poll():
                 with view.ready:

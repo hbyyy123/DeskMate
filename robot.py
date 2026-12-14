@@ -108,10 +108,13 @@ class Robot:
         # STOP uses its own sequence so an independent stop cannot look like
         # the acknowledgement for an in-flight movement.
         self.seq = 255 if operation == 0 else self.seq % 254 + 1
-        data = COMMAND.pack(self.seq, operation, first, second, third)
+        self._write_command(self.seq, operation, first, second, third)
+        return self.seq
+
+    def _write_command(self, seq, operation, first, second, third):
+        data = COMMAND.pack(seq, operation, first, second, third)
         message = self.message.write(ADDRESS, data)
         i2c_retry(lambda: self.bus.i2c_rdwr(message), "Send Romi command")
-        return self.seq
 
     def motion(self, operation, first, second, third=0, guard=None, progress=None, *,
                poll_interval=0.04):
@@ -126,9 +129,14 @@ class Robot:
         started = time.monotonic()
         deadline = started + 14
         acknowledged = False
+        retries = 0
+        retry_at = (0.04, 0.10, 0.20)
         while time.monotonic() < deadline:
             ack, state, error, left, right = self.status()
+            retry = False
             if ack == seq:
+                if retries and not acknowledged:
+                    print(f"Servo ACK seq={seq} axis={first} pulse={second} after {retries} retries", flush=True)
                 acknowledged = True
                 if state == 3:
                     raise DemoError(f"Romi stopped: {ERRORS.get(error, error)} ({left}, {right})")
@@ -136,10 +144,22 @@ class Robot:
                     progress(left, right)
             elif acknowledged or ack != previous:
                 raise DemoError("Motion interrupted by another Romi command")
-            elif time.monotonic() - started >= 0.40:
-                raise DemoError("Romi did not acknowledge the motion command")
+            else:
+                elapsed = time.monotonic() - started
+                if elapsed >= 0.40 or error or state == 3:
+                    raise DemoError(f"Romi did not acknowledge the motion command: op={operation} "
+                                    f"args=({first},{second},{third}) seq={seq} previous={previous} "
+                                    f"status=({ack},{state},{error}) retries={retries}")
+                # D8 ignores duplicate sequence IDs. Only retry an absolute
+                # servo target while the previous completed command is visible.
+                retry = (operation == 2 and self.signature == RELEASE_SIGNATURE
+                         and previous != 0 and state == 2 and retries < len(retry_at)
+                         and elapsed >= retry_at[retries])
             if guard is not None:
                 guard()
+            if retry and time.monotonic() - started < 0.40:
+                self._write_command(seq, operation, first, second, third)
+                retries += 1
             if ack == seq and state == 2:
                 return left, right
             time.sleep(poll_interval)
@@ -262,6 +282,19 @@ class Nano:
         self.sample = None
         self.timestamp = 0.0
         return self.latest(timeout)
+
+    def wait_for_stream(self, timeout):
+        # Opening USB serial can reset the Nano. A buffered line just before
+        # reset is not proof that the ~40 ms feedback stream has resumed.
+        deadline = time.monotonic() + timeout
+        self.refresh(timeout)
+        while time.monotonic() < deadline:
+            before = self.timestamp
+            time.sleep(0.10)
+            self.read_available()
+            if 0 < self.timestamp - before < 0.25:
+                return self.sample
+        raise FeedbackError("Fresh Nano feedback is missing at startup")
 
     def read_available(self):
         try:

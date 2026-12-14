@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import robot as protocol
 
 from deskauto import Geometry, Pickup, Pose, View, check_feedback, check_voltage
 from deskvision import Observation, detect, encode, fit_camera_to_body, vision_settings
@@ -246,7 +247,8 @@ class VisionPickupTest(unittest.TestCase):
                  patch("vision_pickup.turn_to", side_effect=fake_turn), \
                  patch("vision_pickup.count_drive", side_effect=fake_count_drive), \
                  patch("vision_pickup.timed_drive", side_effect=fake_timed_drive):
-                runner.run()
+                vision_pickup.open_jaw(robot, nano, config, runner.feedback_guard, view, stage="Startup_open")
+                runner.run_from_open()
 
         return runner, sim, view, run
 
@@ -940,9 +942,30 @@ class VisionPickupTest(unittest.TestCase):
     def test_open_jaw_tolerates_small_offset_after_settling(self):
         runner, sim, view, _ = self._make_harness((0.55, 0.0))
         with patch.object(runner.nano, "jaw_sample", side_effect=[158, 121, 120]):
-            runner.open_jaw("Jaw_open")
+            vision_pickup.open_jaw(runner.robot, runner.nano, runner.config, runner.guard, view, stage="Jaw_open")
         self.assertEqual("Jaw_open", view.stage)
         self.assertEqual([("gripper", 550), ("gripper", 0)], sim.events)
+
+    def test_dropoff_at_90_adc_releases_pwm_then_reverses_once(self):
+        runner, sim, view, run = self._make_harness((0.55, 0.0))
+        runner.config["gripper_open_adc"] = 114
+        original = runner.nano.jaw_sample
+        opening = iter([90, 87, 92, 90])
+
+        def sample(seconds, guard):
+            if sim.jaw_pwm == 550:
+                return next(opening)
+            return original(seconds, guard)
+
+        with patch.object(runner.nano, "jaw_sample", side_effect=sample):
+            run()
+        self.assertEqual("Complete", view.stage)
+        self.assertEqual("Jaw_open", view.events[-2]["stage"])
+        self.assertIn("[92, 90]", view.events[-2]["detail"])
+        self.assertEqual([("gripper", 550), ("gripper", 0)], sim.events[-3:-1])
+        self.assertEqual(1, sum(e[0] == "timed_drive" for e in sim.events))
+        self.assertEqual(("timed_drive", 1), sim.events[-1][:2])
+        self.assertLess(sim.events[-1][2], 0)
 
     def test_restore_failure_does_not_open_or_reverse_even_with_non_strict_grasp(self):
         runner, sim, view, run = self._make_harness(
@@ -1058,14 +1081,36 @@ class VisionPickupTest(unittest.TestCase):
             run()
         self.assertEqual([("gripper", 550), ("gripper", 0)], sim.events)
 
-    def test_slow_open_waits_for_arrival_and_jam_stops_before_motion(self):
+    def test_startup_uses_stability_under_pwm_instead_of_absolute_adc(self):
+        for adc in (78, 80, 86, 114, 150):
+            with self.subTest(adc=adc):
+                runner, sim, view, run = self._make_harness((0.5, 0.0))
+                runner.config["gripper_open_adc"] = 114
+                sample = runner.nano.jaw_sample
+                def measured(seconds, guard):
+                    if sim.events == [("gripper", 550)]:
+                        self.assertEqual(550, sim.jaw_pwm)
+                        return adc
+                    return sample(seconds, guard)
+                with patch.object(runner.nano, "jaw_sample", side_effect=measured):
+                    run()
+                self.assertEqual([("gripper", 550), ("gripper", 0)], sim.events[:2])
+                self.assertIn(f"[{adc}, {adc}]", view.events[0]["detail"])
+                self.assertEqual("Complete", view.stage)
+
+    def test_slow_open_waits_for_stability_and_releases_on_error(self):
         runner, sim, view, run = self._make_harness((0.5, 0.0))
-        with patch.object(runner.nano, "jaw_sample", side_effect=[246, 155, 104]):
-            runner.open_jaw("Startup_open")
+        with patch.object(runner.nano, "jaw_sample", side_effect=[246, 155, 104, 101]):
+            vision_pickup.open_jaw(runner.robot, runner.nano, runner.config, runner.guard, view, stage="Startup_open")
         self.assertEqual([("gripper", 550), ("gripper", 0)], sim.events)
         sim.events.clear()
-        with patch.object(runner.nano, "jaw_sample", return_value=244):
-            with self.assertRaisesRegex(DemoError, "full open.*244"):
+        with patch.object(runner.nano, "jaw_sample", side_effect=[220, 180, 135, 102]):
+            with self.assertRaisesRegex(DemoError, "still moving"):
+                run()
+        self.assertEqual([("gripper", 550), ("gripper", 0)], sim.events)
+        sim.events.clear()
+        with patch.object(runner.nano, "jaw_sample", side_effect=FeedbackError("lost Nano")):
+            with self.assertRaisesRegex(FeedbackError, "lost Nano"):
                 run()
         self.assertEqual([("gripper", 550), ("gripper", 0)], sim.events)
 
@@ -1322,6 +1367,60 @@ class SimulatedPickup(Pickup):
 
 
 class ProtocolTest(unittest.TestCase):
+    def test_lift_after_return_retries_identical_d8_packet_until_ack(self):
+        for dropped in range(4):
+            robot = Robot.__new__(Robot)
+            robot.seq, robot.require_auto, robot.signature = 255, True, RELEASE_SIGNATURE
+            clock, writes, checks = [0.0], [], []
+            active = [0]
+            def status():
+                if len(writes) <= dropped:
+                    return 255, 2, 0, 9000, 9000
+                active[0] += 1
+                return 2, (1 if active[0] < 6 else 2), 0, 9000, 9000
+
+            robot.status = status
+            robot._write_command = lambda *packet: writes.append(packet)
+            with patch("robot.time.monotonic", side_effect=lambda: clock[0]), \
+                 patch("robot.time.sleep", side_effect=lambda t: clock.__setitem__(0, clock[0]+t)):
+                robot.axis("lift", 1725, lambda: checks.append(clock[0]))
+            self.assertEqual([(2, 2, 1, 1725, 0)] * (1 + dropped), writes)
+            self.assertEqual(2, robot.seq)
+            self.assertGreater(len(checks), len(writes))
+
+    def test_no_replay_for_drive_reset_fault_or_other_command_and_bounded_servo_retry(self):
+        for op, status, count in (
+                (1, (255, 2, 0), 1), (2, (0, 0, 0), 1), (2, (255, 3, 5), 1),
+                (2, (7, 2, 0), 1), (2, (255, 2, 0), 4), (2, (255, 1, 0), 1)):
+            robot = Robot.__new__(Robot)
+            robot.seq, robot.require_auto, robot.signature = 255, True, RELEASE_SIGNATURE
+            clock, writes = [0.0], []
+            robot.status = lambda: (*status, 0, 0) if writes else (255, 2, 0, 0, 0)
+            robot._write_command = lambda *packet: writes.append(packet)
+            with patch("robot.time.monotonic", side_effect=lambda: clock[0]), \
+                 patch("robot.time.sleep", side_effect=lambda t: clock.__setitem__(0, clock[0]+t)):
+                with self.assertRaises(DemoError):
+                    robot.motion(op, 1, 1725)
+            self.assertEqual(count, len(writes))
+            self.assertLess(clock[0], 0.46)
+
+    def test_nano_waits_out_pre_reset_line_before_startup(self):
+        clock = [1.0]
+        class Stream:
+            def reset_input_buffer(self):
+                pass
+            def read_all(self):
+                if clock[0] == 1.0:
+                    return b"410,400,80\n"
+                return b"441,438,94\n" if clock[0] >= 2.4 else b""
+        with patch("robot.time.monotonic", side_effect=lambda: clock[0]), \
+             patch("robot.time.sleep", side_effect=lambda t: clock.__setitem__(0, clock[0]+t)):
+            self.assertEqual((441, 438, 94), protocol.Nano(Stream()).wait_for_stream(5))
+            self.assertGreaterEqual(clock[0], 2.5)
+            clock[0] = 1.0
+            with self.assertRaises(FeedbackError):
+                protocol.Nano(Stream()).wait_for_stream(0.5)
+
     def test_stop_retries_only_stop_and_keeps_feedback_live(self):
         for dropped in (0, 1, 2, 3):
             with self.subTest(dropped=dropped):

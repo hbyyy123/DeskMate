@@ -65,9 +65,13 @@ async function refresh() {
       ' | Heading: ' + (s.pose[2] * 180 / Math.PI).toFixed(1) + '\\u00b0' : '');
     write('grip', s.grip ? 'Gripper: ' + s.grip.event.replaceAll('_', ' ') +
       (s.grip.adc == null ? '' : ' | ADC ' + s.grip.adc) : '');
+    // The Pi may have booted without an RTC or network. Anchor its monotonic
+    // event times to the viewing device's clock, even over a direct cable.
+    const bootMs = Date.now() - s.uptime_s * 1000;
     const items = s.events.slice(-8).reverse().map(e => {
       const li = document.createElement('li');
-      li.textContent = e.detail;
+      const when = new Date(bootMs + e.at_s * 1000);
+      li.textContent = when.toLocaleTimeString() + '  ' + e.detail;
       return li;
     });
     document.getElementById('events').replaceChildren(...items);
@@ -254,6 +258,7 @@ class View:
                     obstacle = {"code": obs_item.code, "xyz": obs_item.xyz,
                                 "depth_samples": obs_item.samples}
             return {"stage": self.stage, "detail": self.detail, "camera": camera,
+                    "uptime_s": round(time.monotonic(), 3),
                     "pose": self.pose, "grip": self.grip, "target": target,
                     "obstacle": obstacle, "events": list(self.events)}
 

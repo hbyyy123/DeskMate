@@ -545,9 +545,12 @@ def record_button(event, detail, boot_id):
     try:
         wlan = Path("/sys/class/net/wlan0/operstate")
         wifi = wlan.read_text().strip() if wlan.is_file() else "unavailable"
+        ntp = "yes" if Path("/run/systemd/timesync/synchronized").exists() else "no"
         timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
         with path.open("a", encoding="utf-8") as stream:
-            stream.write(f"{timestamp} boot={boot_id} wlan0={wifi} {message}\n")
+            # Offline wall time can jump when the Pi reconnects to NTP.
+            stream.write(f"{timestamp} boot={boot_id} uptime_s={time.monotonic():.3f} "
+                         f"ntp_seen={ntp} wlan0={wifi} {message}\n")
             stream.flush()
             os.fsync(stream.fileno())
     except OSError as error:

@@ -28,13 +28,15 @@ Use the live page or inspect the service log on the Pi with `journalctl -u deskm
 
 ### 1. Fully Offline Mode (No Laptop / No Wi-Fi Required)
 1. Power the Raspberry Pi via its dedicated USB-C power bank and turn on the Romi battery pack (with the `5V -> RPISHDN` isolation jumper installed).
-2. Wait ~20–30 seconds for boot and `deskmate-pickup.service` initialization.
-3. Set the arm height and wrist angle for pickup. Place the cup about 30-90 cm away on a clear flat surface. Press **Button A** once. The jaws move to the calibrated full-open position on every run. The wrist and lift stay at the staged pose until grasping.
+2. Allow about 30 seconds after powering both boards. If the preview is available, wait for `Ready`. A press before the first counter read becomes part of the baseline and does not start a run. Neither network access nor an accurate wall clock is required.
+3. Set the arm height and wrist angle for pickup. Place the cup about 30-90 cm away on a clear flat surface. Press **Button A** once and keep the base still during the first 5 seconds. After fresh Nano feedback arrives, the controller commands full opening before gyro calibration. Two successive jaw medians within 3 ADC counts under active PWM indicate a settled jaw, regardless of absolute ADC. A mechanical jam can also look stationary, so keep the jaw path clear. The wrist and lift stay at the staged pose until grasping.
 4. If the cup is already visible, the robot centers it directly. Otherwise it sweeps in one direction up to a full turn (365 degrees including overlap). The gyro adjusts the starting `search_pwm` (56 by default) toward 42 degrees per second, slowing toward 32 when two observations agree and time permits. A right detour starts a left sweep and a left detour starts a right sweep.
    - A new cup requires four agreeing observations in five frames spanning at least 0.15 s. A centered cup confirmed at rest can be approached immediately.
    - If confirmation comes after the robot has turned past the cup, it stops and checks the bearing again. After a turn, two of three fresh stationary frames must match the confirmed cup. If the check fails, the robot resumes the same sweep for the remaining angle, with at most three retries. A full sweep without a lock ends with one more stationary check.
 5. With the example configuration, an orange obstacle within 14.5 cm of the path center and at least 4 cm in front of the cup triggers a 45° detour at 34 cm. An obstacle already closer than 22 cm in the path stops the run. After a detour, the robot returns via the saved waypoint. At the origin it lowers the arm, restores the starting wrist angle, opens the jaws, then reverses for one second. Check `Contact` for closure time.
 6. The service returns to `Ready` after release or a failed attempt. To check a full sweep, remove the cup and look for `Scan_end` in `journalctl -u deskmate-pickup.service`. A full turn with `locked=False` followed by `No target confirmed` is expected in this test.
+
+For offline diagnosis, group `button_attempts.log` by boot ID and `uptime_s`. Wall time may be wrong after power loss until NTP synchronizes. `TRACE` saves the recent stages after each run, including scan statistics. The preview estimates event times using the viewing device's clock and the Pi's uptime.
 
 ### 2. Live Browser View Over PC Hotspot
 Because `deskmate-pickup.service` binds to `0.0.0.0:8080` on boot:
