@@ -1,5 +1,11 @@
 # DeskMate Autonomous Visual Pickup
 
+With one button press, DeskMate finds a light-green cup, detours around an obstacle if needed, and brings the cup back to its starting point.
+
+**[Demo video (MP4, 64 MB)](https://raw.githubusercontent.com/hbyyy123/DeskMate/readme-media/git_demo.mp4)** | **[Project poster (PDF)](https://github.com/hbyyy123/DeskMate/blob/readme-media/Poster_Group%203.pdf)**
+
+[![DeskMate project poster showing the robot, retrieval sequence, and lab results](https://raw.githubusercontent.com/hbyyy123/DeskMate/readme-media/poster.png)](https://github.com/hbyyy123/DeskMate/blob/readme-media/Poster_Group%203.pdf)
+
 DeskMate uses an Intel RealSense D435 RGB-D camera, a Raspberry Pi controller, a Pololu Romi 32U4 base (firmware `0xD8`), and an Arduino Nano servo feedback bridge to locate a tabletop target, approach smoothly at 50 Hz under gyroscope heading control, grasp gently, lift and release gripper PWM during transport, return to the origin, set the object down, and retreat.
 
 A systemd service (`deskmate-pickup.service`) runs the system completely offline on boot (triggered by Romi **Button A**) while serving a live color camera stream, target overlay, and stage telemetry on port `8080` whenever connected to a hotspot or local network.
