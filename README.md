@@ -2,7 +2,9 @@
 
 With one button press, DeskMate finds a light-green cup, detours around an obstacle if needed, and brings the cup back to its starting point.
 
-**[Demo video (MP4, 64 MB)](https://raw.githubusercontent.com/hbyyy123/DeskMate/readme-media/git_demo.mp4)** | **[Project poster (PDF)](https://github.com/hbyyy123/DeskMate/blob/readme-media/Poster_Group%203.pdf)**
+https://github.com/user-attachments/assets/d42417c4-f4cc-40ea-8441-144092eb9b1a
+
+**[Download original video (MP4, 64 MB)](https://raw.githubusercontent.com/hbyyy123/DeskMate/readme-media/git_demo.mp4)** | **[Project poster (PDF)](https://github.com/hbyyy123/DeskMate/blob/readme-media/Poster_Group%203.pdf)**
 
 [![DeskMate project poster showing the robot, retrieval sequence, and lab results](https://raw.githubusercontent.com/hbyyy123/DeskMate/readme-media/poster.png)](https://github.com/hbyyy123/DeskMate/blob/readme-media/Poster_Group%203.pdf)
 
