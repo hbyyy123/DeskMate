@@ -25,6 +25,7 @@
   <a href="https://numpy.org/"><img src="https://img.shields.io/badge/NumPy-013243?style=flat-square&logo=numpy&logoColor=white" height="20" alt="NumPy"></a>
   <a href="https://www.arduino.cc/"><img src="https://img.shields.io/badge/Arduino-C%2B%2B-00979D?style=flat-square&logo=arduino&logoColor=white&labelColor=374151" height="20" alt="Arduino C++"></a>
   <a href="https://www.debian.org/"><img src="https://img.shields.io/badge/Debian-systemd-A81D33?style=flat-square&logo=debian&logoColor=white&labelColor=374151" height="20" alt="Debian systemd"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-15803D?style=flat-square&logo=opensourceinitiative&logoColor=white&labelColor=374151" height="20" alt="MIT License"></a>
 </p>
 
 <table width="100%">
@@ -220,3 +221,7 @@ Ensure udev permissions allow the `plugdev` group access to Intel RealSense `808
   ```bash
   python3 -m unittest -v test_deskauto
   ```
+
+## <img src="https://api.iconify.design/lucide/scale.svg?color=%2315803D" width="20" height="20" align="absmiddle" alt=""> License
+
+This project is released under the [MIT License](LICENSE). Copyright © 2026 Boyong Huang.
