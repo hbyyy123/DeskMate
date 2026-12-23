@@ -1,8 +1,6 @@
 <div align="center">
 
-<h1>DeskMate</h1>
-
-<p><strong>Autonomous Visual Pickup with One-Button Offline Operation</strong></p>
+<h1>DeskMate: Vision-Guided Autonomous Object Retrieval with a Low-Cost Mobile Manipulator</h1>
 
 <p><sub>UC Berkeley · EECS 249A · Group 3</sub></p>
 
@@ -10,28 +8,23 @@
   <a href="https://raw.githubusercontent.com/hbyyy123/DeskMate/readme-media/git_demo.mp4">
     <img src="https://img.shields.io/badge/Demo_Video-MP4-B91C1C?style=flat-square&logo=youtube&logoColor=white&labelColor=374151" height="24" alt="Demo Video (MP4)">
   </a>
-  &nbsp;&nbsp;
+  &nbsp;
   <a href="https://raw.githubusercontent.com/hbyyy123/DeskMate/readme-media/Final_report_group3.pdf">
     <img src="https://img.shields.io/badge/Report-PDF-003262?style=flat-square&logo=googledocs&logoColor=white&labelColor=374151" height="24" alt="Report (PDF)">
   </a>
-  &nbsp;&nbsp;
+  &nbsp;
   <a href="https://github.com/hbyyy123/DeskMate/blob/readme-media/Poster_Group%203.pdf">
     <img src="https://img.shields.io/badge/Poster-PDF-B45309?style=flat-square&logo=googleslides&logoColor=white&labelColor=374151" height="24" alt="Poster (PDF)">
   </a>
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/Python-3.13-3776AB?style=flat-square&logo=python&logoColor=white&labelColor=374151" height="20" alt="Python 3.13">
-  &nbsp;
-  <img src="https://img.shields.io/badge/OpenCV-RGB--D-5C3EE8?style=flat-square&logo=opencv&logoColor=white&labelColor=374151" height="20" alt="OpenCV RGB-D">
-  &nbsp;
-  <img src="https://img.shields.io/badge/RealSense-v2.59.2-0068B5?style=flat-square&logo=intel&logoColor=white&labelColor=374151" height="20" alt="RealSense v2.59.2">
-  &nbsp;
-  <img src="https://img.shields.io/badge/NumPy-Scientific-013243?style=flat-square&logo=numpy&logoColor=white&labelColor=374151" height="20" alt="NumPy">
-  &nbsp;
-  <img src="https://img.shields.io/badge/Firmware-Arduino_C%2B%2B-00979D?style=flat-square&logo=arduino&logoColor=white&labelColor=374151" height="20" alt="Arduino C++">
-  &nbsp;
-  <img src="https://img.shields.io/badge/OS-Debian_%2F_systemd-A81D33?style=flat-square&logo=debian&logoColor=white&labelColor=374151" height="20" alt="Debian / systemd">
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.13-3776AB?style=flat-square&logo=python&logoColor=white&labelColor=374151" height="20" alt="Python 3.13"></a>
+  <a href="https://opencv.org/"><img src="https://img.shields.io/badge/OpenCV-5C3EE8?style=flat-square&logo=opencv&logoColor=white" height="20" alt="OpenCV"></a>
+  <a href="https://github.com/realsenseai/librealsense/tree/v2.59.2"><img src="https://img.shields.io/badge/RealSense-v2.59.2-0068B5?style=flat-square&logo=intel&logoColor=white&labelColor=374151" height="20" alt="RealSense v2.59.2"></a>
+  <a href="https://numpy.org/"><img src="https://img.shields.io/badge/NumPy-013243?style=flat-square&logo=numpy&logoColor=white" height="20" alt="NumPy"></a>
+  <a href="https://www.arduino.cc/"><img src="https://img.shields.io/badge/Arduino-C%2B%2B-00979D?style=flat-square&logo=arduino&logoColor=white&labelColor=374151" height="20" alt="Arduino C++"></a>
+  <a href="https://www.debian.org/"><img src="https://img.shields.io/badge/Debian-systemd-A81D33?style=flat-square&logo=debian&logoColor=white&labelColor=374151" height="20" alt="Debian systemd"></a>
 </p>
 
 <table width="100%">
