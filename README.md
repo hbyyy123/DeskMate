@@ -64,12 +64,12 @@ https://github.com/user-attachments/assets/d42417c4-f4cc-40ea-8441-144092eb9b1a
 [![DeskMate project poster showing the robot, retrieval sequence, and lab results](https://raw.githubusercontent.com/hbyyy123/DeskMate/readme-media/poster.png)](https://github.com/hbyyy123/DeskMate/blob/readme-media/Poster_Group%203.pdf)
 
 <p align="center">
-  <a href="#system-overview">Overview</a> ·
-  <a href="#offline-operation--live-preview">Operation</a> ·
-  <a href="#hardware--wiring">Hardware</a> ·
-  <a href="#troubleshooting">Troubleshooting</a> ·
-  <a href="#software-firmware--calibration">Setup</a> ·
-  <a href="#manual-commands--unit-tests">Commands</a>
+  <a href="#-system-overview">Overview</a> ·
+  <a href="#-offline-operation--live-preview">Operation</a> ·
+  <a href="#-hardware--wiring">Hardware</a> ·
+  <a href="#-troubleshooting">Troubleshooting</a> ·
+  <a href="#-software-firmware--calibration">Setup</a> ·
+  <a href="#-manual-commands--unit-tests">Commands</a>
 </p>
 
 ---
